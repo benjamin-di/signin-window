@@ -57,7 +57,7 @@ their trust boundaries differ.
 | Operation | Contract |
 | --- | --- |
 | Local browser logout | Ends that host browser session; does not revoke API grants or log out the vendor |
-| Identity/group/grant change | Enforcement and token lifetime belong to the identity provider, API gateway and host; optional OIDC browser sessions are bounded to 15 minutes |
+| Identity/group/grant change | Enforcement and token lifetime belong to the identity provider, API gateway and host; optional OIDC browser sessions default to 12 hours (configurable 60s–24h) and support OIDC Back-Channel Logout (`/connections/backchannel-logout`) for immediate revocation |
 | Cancel an attempt | Ends the current sign-in according to its lifecycle; does not erase a previously accepted account session |
 | Accept a sign-in | Requires application verification of provider identity, entitlement, expected revision and publication outcome |
 | Disconnect an account | Application-owned durable barrier; must also stop native readers, credential writers and maintenance after restart |

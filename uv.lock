@@ -742,7 +742,7 @@ wheels = [
 
 [[package]]
 name = "signin-window"
-version = "0.16.1"
+version = "0.17.1"
 source = { editable = "." }
 dependencies = [
     { name = "anyio" },
@@ -767,6 +767,7 @@ delegation = [
 oidc = [
     { name = "authlib" },
     { name = "httpx2" },
+    { name = "joserfc" },
 ]
 
 [package.dev-dependencies]
@@ -779,6 +780,7 @@ dev = [
     { name = "cryptography" },
     { name = "httpx" },
     { name = "httpx2" },
+    { name = "joserfc" },
     { name = "pydantic" },
     { name = "pyjwt", extra = ["crypto"] },
     { name = "pytest" },
@@ -795,6 +797,7 @@ requires-dist = [
     { name = "cryptography", marker = "extra == 'delegation'", specifier = ">=44" },
     { name = "httpx2", marker = "extra == 'delegation'", specifier = ">=2.13,<3" },
     { name = "httpx2", marker = "extra == 'oidc'", specifier = ">=2.13,<3" },
+    { name = "joserfc", marker = "extra == 'oidc'", specifier = ">=1,<2" },
     { name = "patchright", marker = "extra == 'chromium'", specifier = ">=1.52,<2" },
     { name = "pydantic", marker = "extra == 'automation'", specifier = ">=2.11,<3" },
     { name = "pydantic", marker = "extra == 'chromium'", specifier = ">=2.11,<3" },
@@ -814,6 +817,7 @@ dev = [
     { name = "cryptography", specifier = ">=44" },
     { name = "httpx", specifier = ">=0.27" },
     { name = "httpx2", specifier = ">=2.13,<3" },
+    { name = "joserfc", specifier = ">=1,<2" },
     { name = "pydantic", specifier = ">=2.11,<3" },
     { name = "pyjwt", extras = ["crypto"], specifier = ">=2.10,<3" },
     { name = "pytest", specifier = ">=8" },

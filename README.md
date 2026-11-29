@@ -759,8 +759,11 @@ cookie must never reactivate an inactive person. Neither callback receives
 provider tokens. A callback exception refuses the sign-in.
 
 The browser holds an opaque Secure/HttpOnly/SameSite cookie with no Domain
-attribute. Private server-side sessions last at most 15 minutes. Provider
-tokens are discarded after callback verification. Sign-out is an exact-origin
+attribute. Private server-side sessions default to 12 hours (`OIDCConfig.session_max_age`,
+configurable between 60 seconds and 24 hours) and `BrowserAuth.routes()` exposes
+`POST /connections/backchannel-logout` (OIDC Back-Channel Logout 1.0) to revoke
+a subject's sessions immediately when the identity provider signals logout or
+access removal. Provider tokens are discarded after callback verification. Sign-out is an exact-origin
 POST and ends this local browser session; it does not revoke provider credentials
 or agent permissions. It answers with a signed-out page rather than the connections
 home, so a host that sends signed-out visitors straight to sign-in does not sign

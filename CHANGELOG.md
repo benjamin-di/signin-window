@@ -1,5 +1,28 @@
 # Changelog
 
+## [0.17.1] - 2026-11-29
+
+### Fixed
+
+- Allow the standard OIDC Back-Channel Logout 1.0 event URI host (`schemas.openid.net`) in public export verification so `v0.17.x` publishes cleanly to the public repository and PyPI.
+
+### Upgrade
+
+- Action required: None.
+- Rollback: compatible with `v0.17.0`.
+
+## [0.17.0] - 2026-11-29
+
+### Added
+
+- Add `OIDCConfig.session_max_age` (default `43200` seconds / 12 hours, configurable between `60` and `86400` seconds), decoupled from `id_token.exp` while still validating `id_token.exp` at callback time and preserving 5-minute `require_fresh` step-up.
+- Add `POST /connections/backchannel-logout` to `BrowserAuth.routes()` implementing OIDC Back-Channel Logout 1.0 (asymmetric JWKS signature verification with cooldown-gated key-rotation refresh, strict claim and algorithm checks, bounded `logout_tokens` `jti` replay table, and atomic subject/family/pending revocation including legacy pre-migration session rows).
+
+### Upgrade
+
+- Action required: None.
+- Rollback: compatible with `v0.16.1`.
+
 ## [0.16.1] - 2026-11-29
 
 ### Fixed

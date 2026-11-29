@@ -7,8 +7,10 @@ never belong in this browser session store.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import html
+import json
 import logging
 import math
 import os
@@ -21,9 +23,11 @@ import unicodedata
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from urllib.parse import quote, urlsplit
+from urllib.parse import parse_qs, quote, urlsplit
 
 from authlib.integrations.starlette_client import OAuth
+from joserfc import jwt as _jwt
+from joserfc.jwk import KeySet as _KeySet
 from starlette.requests import HTTPConnection, Request
 from starlette.responses import HTMLResponse, RedirectResponse, Response
 from starlette.routing import Route
@@ -53,11 +57,39 @@ PAGE_HEADERS = {
 _LOGGER = logging.getLogger(__name__)
 _SID = re.compile(r"[A-Za-z0-9_-]{43}\Z")
 _CLAIM = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}\Z")
-_MAX_AGE = 900
+#: Default browser session lifetime (12 hours), paired with OIDC Back-Channel Logout for prompt revocation.
+DEFAULT_SESSION_MAX_AGE = 43200
+_MIN_SESSION_MAX_AGE = 60
+_MAX_SESSION_MAX_AGE = 86400
+_MAX_AGE = DEFAULT_SESSION_MAX_AGE
 #: How long a started sign-in may take at the identity provider before its callback is refused.
 _PENDING_SECONDS = 600
 #: Maximum concurrent pending sign-in attempts kept per browser cookie.
 _MAX_PENDING_PER_SESSION = 4
+#: Maximum bytes accepted on the OIDC Back-Channel Logout POST body.
+_LOGOUT_TOKEN_MAX_BYTES = 16384
+#: How long a consumed back-channel logout ``jti`` is retained to block replays.
+_LOGOUT_JTI_TTL = 600
+#: Allowed asymmetric JWS algorithms for OIDC Back-Channel Logout tokens.
+_LOGOUT_ALGORITHMS = ["RS256", "RS384", "RS512", "ES256", "ES384", "ES512", "PS256", "PS384", "PS512", "EdDSA"]
+_BACKCHANNEL_LOGOUT_EVENT = "http://schemas.openid.net/event/backchannel-logout"
+#: Minimum interval between unauthenticated forced JWKS refreshes on back-channel logout signature failure.
+_JWKS_REFRESH_COOLDOWN = 60.0
+
+
+def _has_allowed_jws_header(token: str) -> bool:
+    """True when ``token`` is a 3-part compact JWS whose protected header names an allowed asymmetric algorithm."""
+    parts = token.split(".")
+    if len(parts) != 3 or not parts[0] or not parts[1] or not parts[2] or len(parts[0]) > 4096:
+        return False
+    try:
+        padded = parts[0] + "=" * (-len(parts[0]) % 4)
+        header = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")))
+    except Exception:
+        return False
+    return isinstance(header, dict) and header.get("alg") in _LOGOUT_ALGORITHMS
+
+
 #: A sign-in whose verified ``auth_time`` is at most this old already counts as a fresh confirmation.
 RECENT_AUTHENTICATION_SECONDS = 300
 
@@ -84,6 +116,7 @@ class OIDCConfig:
     client_secret: str | None = field(default=None, repr=False)
     allow_loopback_http: bool = False
     label_claim: str = "display_name"
+    session_max_age: int = DEFAULT_SESSION_MAX_AGE
 
     def __post_init__(self):
         for value in (self.issuer, self.public_url):
@@ -107,12 +140,18 @@ class OIDCConfig:
             raise ValueError("Select a bounded list of application identity claims")
         if not isinstance(self.label_claim, str) or not _CLAIM.fullmatch(self.label_claim):
             raise ValueError("Select one display label claim")
+        if (
+            isinstance(self.session_max_age, bool)
+            or not isinstance(self.session_max_age, int)
+            or not _MIN_SESSION_MAX_AGE <= self.session_max_age <= _MAX_SESSION_MAX_AGE
+        ):
+            raise ValueError("Browser session max age must be between 60 and 86400 seconds")
 
 
 class BrowserStore:
     """Bounded opaque browser sessions in an owned private directory, without tokens."""
 
-    def __init__(self, folder: Path, *, clock=time.time):
+    def __init__(self, folder: Path, *, clock=time.time, max_age: int = DEFAULT_SESSION_MAX_AGE):
         if os.name != "posix":
             raise ValueError("Hosted browser sessions require POSIX private file permissions")
         folder = Path(folder)
@@ -124,7 +163,7 @@ class BrowserStore:
             or folder.stat().st_uid != os.getuid()
         ):
             raise ValueError("Browser state must be an owned private directory (0700)")
-        self.path, self.clock = folder / "browser.sqlite3", clock
+        self.path, self.clock, self.max_age = folder / "browser.sqlite3", clock, max_age
         fd = os.open(self.path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
         os.close(fd)
         if (
@@ -134,8 +173,18 @@ class BrowserStore:
         ):
             raise ValueError("Browser state must be an owned private file (0600)")
         with self.db() as db:
-            db.execute("CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, data TEXT, expires REAL)")
+            db.execute("BEGIN IMMEDIATE")
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS sessions ("
+                "id TEXT PRIMARY KEY, data TEXT, expires REAL, issuer TEXT, sub TEXT)"
+            )
+            cols = {row[1] for row in db.execute("PRAGMA table_info(sessions)").fetchall()}
+            if "issuer" not in cols:
+                db.execute("ALTER TABLE sessions ADD COLUMN issuer TEXT")
+            if "sub" not in cols:
+                db.execute("ALTER TABLE sessions ADD COLUMN sub TEXT")
             db.execute("CREATE INDEX IF NOT EXISTS idx_sessions_expires ON sessions(expires)")
+            db.execute("CREATE INDEX IF NOT EXISTS idx_sessions_subject ON sessions(issuer, sub)")
             db.execute("CREATE TABLE IF NOT EXISTS revocations (id TEXT PRIMARY KEY, expires REAL)")
             db.execute("CREATE INDEX IF NOT EXISTS idx_revocations_expires ON revocations(expires)")
             db.execute(
@@ -148,6 +197,8 @@ class BrowserStore:
                 "PRIMARY KEY (sid_digest, state_digest))"
             )
             db.execute("CREATE INDEX IF NOT EXISTS idx_pending_logins_expires ON pending_logins(expires)")
+            db.execute("CREATE TABLE IF NOT EXISTS logout_tokens (jti_digest TEXT PRIMARY KEY, expires REAL NOT NULL)")
+            db.execute("CREATE INDEX IF NOT EXISTS idx_logout_tokens_expires ON logout_tokens(expires)")
 
     @contextmanager
     def db(self):
@@ -178,20 +229,25 @@ class BrowserStore:
 
         if not _SID.fullmatch(sid):
             raise ValueError("Invalid browser session reference")
-        expires = min(self.clock() + _MAX_AGE, float(data.get("expires", self.clock() + _MAX_AGE)))
-        # A sign-in attempt kept beside an identity outlives that identity's remaining minutes, never _MAX_AGE.
+        expires = min(self.clock() + self.max_age, float(data.get("expires", self.clock() + self.max_age)))
+        # A sign-in attempt kept beside an identity outlives that identity's remaining minutes, never self.max_age.
         pending = data.get("pending_expires")
         if isinstance(pending, int | float) and not isinstance(pending, bool) and math.isfinite(pending):
-            expires = min(self.clock() + _MAX_AGE, max(expires, pending))
+            expires = min(self.clock() + self.max_age, max(expires, pending))
         encoded = json.dumps(data)
         if not math.isfinite(expires) or len(encoded) > 65536:
             raise ValueError("Browser session exceeds its bounds")
+        issuer = data.get("issuer") if isinstance(data.get("issuer"), str) else None
+        sub = data.get("sub") if isinstance(data.get("sub"), str) else None
         with self.db() as db:
             db.execute("DELETE FROM sessions WHERE expires<=?", (self.clock(),))
             db.execute(
                 "DELETE FROM sessions WHERE id IN (SELECT id FROM sessions ORDER BY expires DESC LIMIT -1 OFFSET 4095)"
             )
-            db.execute("INSERT OR REPLACE INTO sessions VALUES (?,?,?)", (self.digest(sid), encoded, expires))
+            db.execute(
+                "INSERT OR REPLACE INTO sessions (id, data, expires, issuer, sub) VALUES (?,?,?,?,?)",
+                (self.digest(sid), encoded, expires, issuer, sub),
+            )
 
     def delete(self, sid):
         if not isinstance(sid, str) or not _SID.fullmatch(sid):
@@ -234,12 +290,14 @@ class BrowserStore:
 
         if not _SID.fullmatch(sid):
             raise ValueError("Invalid browser session reference")
-        expires = min(self.clock() + _MAX_AGE, float(data.get("expires", self.clock() + _MAX_AGE)))
+        expires = min(self.clock() + self.max_age, float(data.get("expires", self.clock() + self.max_age)))
         pending = data.get("pending_expires")
         if isinstance(pending, int | float) and not isinstance(pending, bool) and math.isfinite(pending):
-            expires = min(self.clock() + _MAX_AGE, max(expires, pending))
+            expires = min(self.clock() + self.max_age, max(expires, pending))
         now = self.clock()
         dig = self.digest(sid)
+        issuer = data.get("issuer") if isinstance(data.get("issuer"), str) else None
+        sub = data.get("sub") if isinstance(data.get("sub"), str) else None
         with self.db() as db:
             db.execute("BEGIN IMMEDIATE")
             family = data.get("_family") if isinstance(data.get("_family"), str) else None
@@ -269,7 +327,10 @@ class BrowserStore:
             db.execute(
                 "DELETE FROM sessions WHERE id IN (SELECT id FROM sessions ORDER BY expires DESC LIMIT -1 OFFSET 4095)"
             )
-            db.execute("INSERT OR REPLACE INTO sessions VALUES (?,?,?)", (dig, encoded, expires))
+            db.execute(
+                "INSERT OR REPLACE INTO sessions (id, data, expires, issuer, sub) VALUES (?,?,?,?,?)",
+                (dig, encoded, expires, issuer, sub),
+            )
             fam_exp = max(expires, now + _PENDING_SECONDS)
             db.execute("INSERT OR REPLACE INTO session_families VALUES (?,?,?)", (dig, family, fam_exp))
             if old_sid and isinstance(old_sid, str) and _SID.fullmatch(old_sid):
@@ -277,6 +338,61 @@ class BrowserStore:
                     "INSERT OR REPLACE INTO session_families VALUES (?,?,?)",
                     (self.digest(old_sid), family, fam_exp),
                 )
+        return True
+
+    def apply_backchannel_logout(self, jti: str, issuer: str, sub: str, *, ttl: float = _LOGOUT_JTI_TTL) -> bool:
+        """Atomically record ``jti`` and revoke all sessions, families, and pending logins for ``(issuer, sub)``."""
+        if (
+            not isinstance(jti, str)
+            or not 1 <= len(jti) <= 255
+            or not isinstance(issuer, str)
+            or not issuer
+            or not isinstance(sub, str)
+            or not 1 <= len(sub) <= 255
+        ):
+            return False
+        now = self.clock()
+        jti_dig = self.digest(jti)
+        with self.db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            db.execute("DELETE FROM logout_tokens WHERE expires<=?", (now,))
+            if db.execute("SELECT 1 FROM logout_tokens WHERE jti_digest=?", (jti_dig,)).fetchone():
+                return False
+            db.execute(
+                "DELETE FROM logout_tokens WHERE rowid IN ("
+                "SELECT rowid FROM logout_tokens ORDER BY expires DESC, rowid DESC LIMIT -1 OFFSET 4095)"
+            )
+            db.execute("INSERT INTO logout_tokens (jti_digest, expires) VALUES (?,?)", (jti_dig, now + ttl))
+
+            matched_ids = {
+                r[0] for r in db.execute("SELECT id FROM sessions WHERE issuer=? AND sub=?", (issuer, sub)).fetchall()
+            }
+            # Also match legacy rows created before the issuer/sub columns existed.
+            for row_id, raw in db.execute("SELECT id, data FROM sessions WHERE issuer IS NULL").fetchall():
+                try:
+                    parsed = json.loads(raw)
+                except ValueError:
+                    continue
+                if isinstance(parsed, dict) and parsed.get("issuer") == issuer and parsed.get("sub") == sub:
+                    matched_ids.add(row_id)
+            families = set()
+            for sid_dig in matched_ids:
+                row = db.execute("SELECT family FROM session_families WHERE id=?", (sid_dig,)).fetchone()
+                if row:
+                    families.add(row[0])
+            members = set(matched_ids)
+            for fam in families:
+                for (member_id,) in db.execute("SELECT id FROM session_families WHERE family=?", (fam,)).fetchall():
+                    members.add(member_id)
+            db.execute("DELETE FROM revocations WHERE expires<=?", (now,))
+            db.execute("DELETE FROM session_families WHERE expires<=?", (now,))
+            for member_id in members:
+                db.execute("DELETE FROM sessions WHERE id=?", (member_id,))
+                db.execute("DELETE FROM pending_logins WHERE sid_digest=?", (member_id,))
+                db.execute("INSERT OR REPLACE INTO revocations VALUES (?,?)", (member_id, now + _PENDING_SECONDS))
+            for fam in families:
+                db.execute("INSERT OR REPLACE INTO revocations VALUES (?,?)", (fam, now + _PENDING_SECONDS))
+                db.execute("DELETE FROM session_families WHERE family=?", (fam,))
         return True
 
     def is_revoked(self, sid):
@@ -399,7 +515,8 @@ class BrowserAuth:
             not isinstance(home, str)
             or not re.fullmatch(r"/(?:[A-Za-z0-9_.~-]+/)*[A-Za-z0-9_.~-]*", home)
             or any(segment in (".", "..") for segment in home.split("/"))
-            or home.rstrip("/") in ("/connections/login", "/connections/callback", "/connections/logout")
+            or home.rstrip("/")
+            in ("/connections/login", "/connections/callback", "/connections/logout", "/connections/backchannel-logout")
         ):
             raise ValueError("Browser home must be a clean local path starting with /")
         self.config = config
@@ -407,7 +524,8 @@ class BrowserAuth:
         self._suite_source = SuiteSource(directory=suite) if suite is not None else SuiteSource.from_environment()
         self.on_group_refused = on_group_refused
         self.on_sign_in = on_sign_in
-        self.store = BrowserStore(config.state_dir, clock=clock)
+        self.store = BrowserStore(config.state_dir, clock=clock, max_age=config.session_max_age)
+        self._last_jwks_refresh = float("-inf")
         self.cookie = (
             config.cookie_name.removeprefix("__Host-") + "-test" if config.allow_loopback_http else config.cookie_name
         )
@@ -618,12 +736,16 @@ class BrowserAuth:
                 raise ValueError("session revoked")
             # Refresh cookie Max-Age with the same sid so step-ups or retries near expiry outlive _PENDING_SECONDS
             # without rotating away sibling in-flight logins.
-            request.scope["pending_browser_cookie"] = sid
-            request.scope["pending_browser_cookie_max_age"] = (
-                _MAX_AGE + _PENDING_SECONDS if self.identity(request) is not None else _PENDING_SECONDS
+            cookie_max_age = (
+                self.config.session_max_age + _PENDING_SECONDS
+                if self.identity(request) is not None
+                else _PENDING_SECONDS
             )
+            request.scope["pending_browser_cookie_max_age"] = cookie_max_age
+            request.scope["pending_browser_cookie"] = sid
             return response
         except Exception:
+            request.scope.pop("pending_browser_cookie", None)
             request.scope["keep_browser_session"] = True
             return HTMLResponse(
                 page(
@@ -688,10 +810,11 @@ class BrowserAuth:
                 or not all(isinstance(group, str) for group in groups)
             ):
                 raise ValueError("identity refused")
-            expires = min(float(info["exp"]), self.store.clock() + _MAX_AGE)
-            if not math.isfinite(expires) or expires <= self.store.clock():
+            id_exp = float(info["exp"])
+            if not math.isfinite(id_exp) or id_exp <= self.store.clock():
                 reason = "identity_expired"
                 raise ValueError("identity expired")
+            expires = self.store.clock() + self.config.session_max_age
             if self.config.required_group and self.config.required_group not in groups:
                 reason = "group_refused"
                 if self.on_group_refused is not None:
@@ -788,11 +911,115 @@ class BrowserAuth:
             headers=PAGE_HEADERS,
         )
 
+    async def backchannel_logout(self, request: Request):
+        """OIDC Back-Channel Logout 1.0 receiver: verifies a signed ``logout_token`` and revokes the subject."""
+        request.scope["keep_browser_session"] = True
+        reason = "invalid_request"
+        try:
+            content_type = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+            if content_type != "application/x-www-form-urlencoded":
+                reason = "invalid_content_type"
+                raise ValueError("form encoding required")
+            chunks: list[bytes] = []
+            total = 0
+            async for chunk in request.stream():
+                total += len(chunk)
+                if total > _LOGOUT_TOKEN_MAX_BYTES:
+                    reason = "body_too_large"
+                    raise ValueError("logout body exceeds bounds")
+                chunks.append(chunk)
+            form = parse_qs(b"".join(chunks).decode("utf-8"), keep_blank_values=False)
+            tokens = form.get("logout_token")
+            if not tokens or len(tokens) != 1 or not tokens[0]:
+                reason = "missing_token"
+                raise ValueError("logout_token is required")
+            logout_token = tokens[0]
+            if not _has_allowed_jws_header(logout_token):
+                reason = "invalid_signature"
+                raise ValueError("malformed or disallowed JWS header")
+
+            reason = "provider_metadata"
+            metadata = await self.client.load_server_metadata()
+            if metadata.get("issuer") != self.config.issuer:
+                raise ValueError("issuer mismatch")
+            jwks_uri = urlsplit(metadata.get("jwks_uri", ""))
+            local = self.config.allow_loopback_http and jwks_uri.hostname in ("127.0.0.1", "localhost")
+            if (
+                not jwks_uri.hostname
+                or jwks_uri.username
+                or jwks_uri.password
+                or jwks_uri.fragment
+                or (jwks_uri.scheme != "https" and not (local and jwks_uri.scheme == "http"))
+            ):
+                raise ValueError("jwks_uri must use HTTPS")
+
+            reason = "invalid_signature"
+            jwk_set = await self.client.fetch_jwk_set()
+            try:
+                decoded = _jwt.decode(logout_token, _KeySet.import_key_set(jwk_set), algorithms=_LOGOUT_ALGORITHMS)
+            except Exception:
+                # Refresh JWKS at most once per cooldown window in case the provider rotated signing keys.
+                now_refresh = self.store.clock()
+                if now_refresh - self._last_jwks_refresh < _JWKS_REFRESH_COOLDOWN:
+                    raise
+                self._last_jwks_refresh = now_refresh
+                jwk_set = await self.client.fetch_jwk_set(force=True)
+                decoded = _jwt.decode(logout_token, _KeySet.import_key_set(jwk_set), algorithms=_LOGOUT_ALGORITHMS)
+
+            reason = "invalid_claims"
+            claims = decoded.claims
+            if not isinstance(claims, dict):
+                raise ValueError("logout claims must be an object")
+            now = self.store.clock()
+            aud = claims.get("aud")
+            audiences = [aud] if isinstance(aud, str) else aud
+            iat = claims.get("iat")
+            if (
+                decoded.header.get("typ") not in ("logout+jwt", "JWT")
+                or claims.get("iss") != self.config.issuer
+                or not isinstance(audiences, list)
+                or not all(isinstance(a, str) for a in audiences)
+                or self.config.client_id not in audiences
+                or type(iat) not in (int, float)
+                or not math.isfinite(iat)
+                or not now - 300 <= iat <= now + 30
+                or "nonce" in claims
+                or claims.get("events") != {_BACKCHANNEL_LOGOUT_EVENT: {}}
+            ):
+                raise ValueError("invalid logout claims")
+            for field_name in ("exp", "nbf"):
+                if field_name in claims and (
+                    type(claims[field_name]) not in (int, float) or not math.isfinite(claims[field_name])
+                ):
+                    raise ValueError("invalid logout time")
+            if claims.get("exp", now + 1) <= now or claims.get("nbf", now) > now + 30:
+                reason = "expired_token"
+                raise ValueError("expired or premature logout token")
+            jti = claims.get("jti")
+            sub = claims.get("sub")
+            if (
+                not isinstance(jti, str)
+                or not 1 <= len(jti) <= 255
+                or not isinstance(sub, str)
+                or not 1 <= len(sub) <= 255
+            ):
+                raise ValueError("logout jti and sub are required")
+
+            reason = "store_error"
+            if not self.store.apply_backchannel_logout(jti, self.config.issuer, sub):
+                reason = "replayed_jti"
+                raise ValueError("replayed logout token")
+            return Response(status_code=200, headers={"Cache-Control": "no-store"})
+        except Exception:
+            _LOGGER.warning("oidc_backchannel_logout_rejected reason=%s", reason)
+            return Response(status_code=400, headers={"Cache-Control": "no-store"})
+
     def routes(self, prefix="/connections"):
         return [
             Route(prefix + "/login", self.login),
             Route(prefix + "/callback", self.callback),
             Route(prefix + "/logout", self.logout, methods=["POST"]),
+            Route(prefix + "/backchannel-logout", self.backchannel_logout, methods=["POST"]),
         ]
 
     def middleware(self, app):
@@ -838,7 +1065,7 @@ class BrowserAuth:
                         cookie.set_cookie(
                             auth.cookie,
                             sid if saved else "",
-                            max_age=(_MAX_AGE + _PENDING_SECONDS) if saved else 0,
+                            max_age=(auth.config.session_max_age + _PENDING_SECONDS) if saved else 0,
                             path="/",
                             httponly=True,
                             samesite="lax",

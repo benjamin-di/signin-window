@@ -227,7 +227,7 @@ def test_logout_and_expiry_remove_cookie_authority(system):
     assert signed_out.status_code == 200 and 'href="/connections/login"' in signed_out.text
     assert client.get("/connections/status").status_code == 401
     assert sign_in(provider, client).status_code == 303
-    auth.store.clock = lambda: time.time() + 901
+    auth.store.clock = lambda: time.time() + auth.config.session_max_age + 1
     assert client.get("/connections/status").status_code == 401
 
 
@@ -449,11 +449,16 @@ def test_a_step_up_started_near_session_expiry_can_still_complete(stepping):
     provider.tamper = {"auth_time": int(time.time()) - 3600, "exp": int(time.time()) + 7200}
     assert sign_in(provider, client).status_code == 303
     start = time.time()
-    auth.store.clock = lambda: start + 850
+    auth.store.clock = lambda: start + auth.config.session_max_age - 50
     location = client.get("/connections/login?reauth=1").headers["location"]
-    auth.store.clock = lambda: start + 950  # The earlier identity has expired; the attempt has not.
+    auth.store.clock = lambda: (
+        start + auth.config.session_max_age + 50
+    )  # The earlier identity has expired; the attempt has not.
     assert client.get("/connections/status").status_code == 401
-    provider.tamper = {"auth_time": int(start + 940), "exp": int(time.time()) + 7200}
+    provider.tamper = {
+        "auth_time": int(start + auth.config.session_max_age + 40),
+        "exp": int(start + auth.config.session_max_age + 7200),
+    }
     assert client.get(path(provider.authorize(location))).status_code == 303
     assert client.get("/connections/status").json()["fresh"] is True
 
@@ -882,3 +887,275 @@ def test_save_pending_rejects_nan_and_evicts_deterministically_on_frozen_clock(t
         assert store.save_pending(sid, f"s-{i}", {"i": i}, expires=now + 600)
     assert store.claim_pending(sid, "s-0") is None
     assert store.claim_pending(sid, "s-1") == {"i": 1}
+
+
+def test_session_outlives_id_token_exp_up_to_session_max_age(system):
+    auth, provider, client = system
+    assert auth.config.session_max_age == 43200
+    start = time.time()
+    auth.store.clock = lambda: start
+    provider.tamper = {"exp": int(start) + 900}
+    assert sign_in(provider, client).status_code == 303
+
+    # Still valid well past the 15-minute id_token.exp, up to 12 hours.
+    auth.store.clock = lambda: start + 3600
+    assert client.get("/connections/status").status_code == 200
+    auth.store.clock = lambda: start + 43201
+    assert client.get("/connections/status").status_code == 401
+
+
+def test_session_max_age_validation(tmp_path):
+    provider = Provider()
+    for bad in (0, 59, 86401, True, "3600"):
+        with pytest.raises(ValueError, match="session max age"):
+            OIDCConfig(
+                provider.issuer,
+                "example-app",
+                "https://app.example.com",
+                tmp_path / "browser",
+                session_max_age=bad,  # type: ignore[arg-type]
+            )
+
+
+def test_backchannel_logout_revokes_all_subject_sessions_and_blocks_replay(tmp_path):
+    provider = Provider()
+    config = OIDCConfig(
+        provider.issuer,
+        "example-app",
+        "https://app.example.com",
+        tmp_path / "browser",
+        required_group="example-users",
+    )
+    auth = BrowserAuth(config, transport=provider.transport())
+
+    async def status(request):
+        who = auth.identity(request)
+        return JSONResponse(who or {}, status_code=200 if who else 401)
+
+    app = auth.middleware(Starlette(routes=[*auth.routes(), Route("/connections/status", status)]))
+    with (
+        TestClient(app, base_url=config.public_url, follow_redirects=False) as client_a1,
+        TestClient(app, base_url=config.public_url, follow_redirects=False) as client_a2,
+        TestClient(app, base_url=config.public_url, follow_redirects=False) as client_b,
+    ):
+        assert sign_in(provider, client_a1).status_code == 303
+        assert sign_in(provider, client_a2).status_code == 303
+        # Start an in-flight step-up on client_a1 that must also be revoked.
+        step_up_loc = client_a1.get("/connections/login?reauth=1").headers["location"]
+        step_up_cb = path(provider.authorize(step_up_loc))
+        # Sign in a different subject on client_b.
+        login_b = client_b.get("/connections/login")
+        assert (
+            client_b.get(path(provider.authorize(login_b.headers["location"], subject="subject-two"))).status_code
+            == 303
+        )
+
+        token = provider.logout_token(sub="subject-one", jti="jti-unique-1")
+        resp = client_a1.post(
+            "/connections/backchannel-logout",
+            content=urlencode({"logout_token": token}),
+            headers={"content-type": "application/x-www-form-urlencoded"},
+        )
+        assert resp.status_code == 200
+        assert resp.headers["cache-control"] == "no-store"
+        assert "set-cookie" not in resp.headers
+
+        # Both sessions and the pending step-up for subject-one are revoked; subject-two is untouched.
+        assert client_a1.get("/connections/status").status_code == 401
+        assert client_a2.get("/connections/status").status_code == 401
+        assert client_a1.get(step_up_cb).status_code == 403
+        assert client_b.get("/connections/status").json()["sub"] == "subject-two"
+
+        # Replaying the exact same jti is rejected.
+        replay = client_a1.post(
+            "/connections/backchannel-logout",
+            content=urlencode({"logout_token": token}),
+            headers={"content-type": "application/x-www-form-urlencoded"},
+        )
+        assert replay.status_code == 400
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "expected_reason"),
+    [
+        ({"aud": "wrong-client"}, "invalid_claims"),
+        ({"typ": "at+jwt"}, "invalid_claims"),
+        ({"extra": {"nonce": "forbidden"}}, "invalid_claims"),
+        ({"extra": {"events": {}}}, "invalid_claims"),
+        ({"extra": {"iat": 1}}, "invalid_claims"),
+        ({"extra": {"exp": 1}}, "expired_token"),
+        ({"extra": {"sub": ""}}, "invalid_claims"),
+    ],
+)
+def test_backchannel_logout_rejects_invalid_tokens_without_revoking_or_leaking(system, caplog, kwargs, expected_reason):
+    _, provider, client = system
+    assert sign_in(provider, client).status_code == 303
+    token = provider.logout_token(jti="secret-jti-value-999", **kwargs)
+    with caplog.at_level("WARNING", logger="signin_window.oidc"):
+        resp = client.post(
+            "/connections/backchannel-logout",
+            content=urlencode({"logout_token": token}),
+            headers={"content-type": "application/x-www-form-urlencoded"},
+        )
+    assert resp.status_code == 400
+    assert f"oidc_backchannel_logout_rejected reason={expected_reason}" in caplog.text
+    assert "secret-jti-value-999" not in caplog.text
+    assert client.get("/connections/status").status_code == 200
+
+
+def test_backchannel_logout_rejects_wrong_signature_and_migrates_legacy_db(tmp_path):
+    import sqlite3
+
+    from joserfc.jwk import RSAKey
+
+    # Seed a legacy 0.16.1 browser.sqlite3 without issuer/sub columns on sessions.
+    folder = tmp_path / "browser"
+    folder.mkdir(mode=0o700)
+    db_path = folder / "browser.sqlite3"
+    conn = sqlite3.connect(db_path)
+    conn.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY, data TEXT, expires REAL)")
+    legacy_sid = secrets.token_urlsafe(32)
+    conn.execute(
+        "INSERT INTO sessions VALUES (?,?,?)",
+        (
+            BrowserStore.digest(legacy_sid),
+            '{"issuer":"https://identity.example.com","sub":"subject-legacy","groups":["example-users"],"claims":{},"expires":9999999999}',
+            9999999999.0,
+        ),
+    )
+    conn.commit()
+    conn.close()
+    db_path.chmod(0o600)
+
+    provider = Provider()
+    config = OIDCConfig(
+        provider.issuer,
+        "example-app",
+        "https://app.example.com",
+        folder,
+        required_group="example-users",
+    )
+    auth = BrowserAuth(config, transport=provider.transport())
+    app = auth.middleware(
+        Starlette(
+            routes=[
+                *auth.routes(),
+                Route(
+                    "/connections/status",
+                    lambda r: JSONResponse(auth.identity(r) or {}, status_code=200 if auth.identity(r) else 401),
+                ),
+            ]
+        )
+    )
+    with TestClient(app, base_url=config.public_url, follow_redirects=False) as client:
+        client.cookies.set(auth.cookie, legacy_sid, domain="app.example.com", path="/")
+        assert client.get("/connections/status").json()["sub"] == "subject-legacy"
+
+        # Wrong signing key is rejected and leaves the legacy session intact.
+        bad_key = RSAKey.generate_key()
+        bad_key.ensure_kid()
+        bad_token = provider.logout_token(sub="subject-legacy", key=bad_key)
+        assert (
+            client.post(
+                "/connections/backchannel-logout",
+                content=urlencode({"logout_token": bad_token}),
+                headers={"content-type": "application/x-www-form-urlencoded"},
+            ).status_code
+            == 400
+        )
+        assert client.get("/connections/status").status_code == 200
+
+        # Valid logout token revokes even the legacy session row.
+        good_token = provider.logout_token(sub="subject-legacy")
+        assert (
+            client.post(
+                "/connections/backchannel-logout",
+                content=urlencode({"logout_token": good_token}),
+                headers={"content-type": "application/x-www-form-urlencoded"},
+            ).status_code
+            == 200
+        )
+        assert client.get("/connections/status").status_code == 401
+
+
+def test_backchannel_logout_jwks_cooldown_alg_rejection_and_body_bounds(system):
+    from joserfc.jwk import RSAKey
+
+    _, provider, client = system
+    assert sign_in(provider, client).status_code == 303
+    jwks_calls_before = provider.calls.count("/jwks")
+
+    # Malformed token and disallowed alg ("none" / "HS256") are rejected before touching JWKS.
+    none_header = base64.urlsafe_b64encode(b'{"alg":"none","typ":"logout+jwt"}').rstrip(b"=").decode()
+    hs_header = base64.urlsafe_b64encode(b'{"alg":"HS256","typ":"logout+jwt"}').rstrip(b"=").decode()
+    payload = base64.urlsafe_b64encode(b'{"sub":"subject-one"}').rstrip(b"=").decode()
+    for bad in ("not-a-jwt", f"{none_header}.{payload}.sig", f"{hs_header}.{payload}.sig"):
+        assert (
+            client.post(
+                "/connections/backchannel-logout",
+                content=urlencode({"logout_token": bad}),
+                headers={"content-type": "application/x-www-form-urlencoded"},
+            ).status_code
+            == 400
+        )
+    assert provider.calls.count("/jwks") == jwks_calls_before
+
+    # Wrong content-type and oversized body are rejected.
+    assert (
+        client.post(
+            "/connections/backchannel-logout",
+            content='{"logout_token":"x"}',
+            headers={"content-type": "application/json"},
+        ).status_code
+        == 400
+    )
+    assert (
+        client.post(
+            "/connections/backchannel-logout",
+            content="logout_token=" + "a" * 20000,
+            headers={"content-type": "application/x-www-form-urlencoded"},
+        ).status_code
+        == 400
+    )
+
+    # Forced JWKS refresh is rate-limited by _JWKS_REFRESH_COOLDOWN on repeated bad signatures.
+    bad_key = RSAKey.generate_key()
+    bad_key.ensure_kid()
+    bad_token = provider.logout_token(sub="subject-one", key=bad_key)
+    for _ in range(3):
+        assert (
+            client.post(
+                "/connections/backchannel-logout",
+                content=urlencode({"logout_token": bad_token}),
+                headers={"content-type": "application/x-www-form-urlencoded"},
+            ).status_code
+            == 400
+        )
+    # Only initial fetch (if uncached) + 1 forced refresh within the cooldown window.
+    assert provider.calls.count("/jwks") - jwks_calls_before <= 2
+
+    # List aud and 255-char sub are accepted; premature nbf is rejected.
+    long_sub = "s" * 255
+    login = client.get("/connections/login")
+    assert client.get(path(provider.authorize(login.headers["location"], subject=long_sub))).status_code == 303
+    assert (
+        client.post(
+            "/connections/backchannel-logout",
+            content=urlencode(
+                {"logout_token": provider.logout_token(sub=long_sub, extra={"nbf": int(time.time()) + 300})}
+            ),
+            headers={"content-type": "application/x-www-form-urlencoded"},
+        ).status_code
+        == 400
+    )
+    assert (
+        client.post(
+            "/connections/backchannel-logout",
+            content=urlencode(
+                {"logout_token": provider.logout_token(sub=long_sub, aud=["other-client", "example-app"])}
+            ),
+            headers={"content-type": "application/x-www-form-urlencoded"},
+        ).status_code
+        == 200
+    )
+    assert client.get("/connections/status").status_code == 401

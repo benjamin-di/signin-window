@@ -83,3 +83,16 @@ class Provider:
             )
 
         return httpx2.MockTransport(handle)
+
+    def logout_token(self, *, sub="subject-one", aud="example-app", jti=None, typ="logout+jwt", extra=None, key=None):
+        signing_key = self.key if key is None else key
+        claims = {
+            "iss": self.issuer,
+            "sub": sub,
+            "aud": aud,
+            "iat": int(time.time()),
+            "jti": jti or secrets.token_urlsafe(16),
+            "events": {"http://schemas.openid.net/event/backchannel-logout": {}},
+            **(extra or {}),
+        }
+        return jwt.encode({"alg": "RS256", "kid": signing_key.kid, "typ": typ}, claims, signing_key)
