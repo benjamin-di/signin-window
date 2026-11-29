@@ -509,8 +509,8 @@ def test_a_callback_that_loses_a_concurrent_claim_writes_nothing(stepping, monke
     auth, provider, client = stepping
     assert sign_in(provider, client).status_code == 303
     location = client.get("/connections/login?reauth=1").headers["location"]
-    # Another request claimed this row after this one read it (a retried or concurrent callback).
-    monkeypatch.setattr(auth.store, "consume", lambda sid: False)
+    # Another request claimed this pending state after this one read it (a retried or concurrent callback).
+    monkeypatch.setattr(auth.store, "claim_pending", lambda sid, state: None)
     lost = client.get(path(provider.authorize(location)))
     assert lost.status_code == 403 and "set-cookie" not in lost.headers
 
@@ -744,3 +744,141 @@ def test_prefixed_custom_home_applies_page_headers_on_stripped_local_path(tmp_pa
         assert response.status_code == 200
         assert response.headers["x-frame-options"] == "DENY"
         assert "frame-ancestors 'none'" in response.headers["content-security-policy"]
+
+
+def test_overlapping_logins_share_pending_cookie_and_first_callback_succeeds(system):
+    auth, provider, client = system
+    first = client.get("/connections/login")
+    cookie_after_first = client.cookies[auth.cookie]
+    second = client.get("/connections/login")
+    assert client.cookies[auth.cookie] == cookie_after_first
+    assert "Max-Age=600" in second.headers["set-cookie"]
+
+    cb1 = path(provider.authorize(first.headers["location"]))
+    cb2 = path(provider.authorize(second.headers["location"]))
+
+    res1 = client.get(cb1)
+    assert res1.status_code == 303
+    assert client.cookies[auth.cookie] != cookie_after_first
+    assert client.get("/connections/status").status_code == 200
+
+    # The superseded sibling callback is rejected without disturbing the new session.
+    res2 = client.get(cb2)
+    assert res2.status_code == 403 and "set-cookie" not in res2.headers
+    assert client.get("/connections/status").status_code == 200
+
+
+def test_forged_callback_does_not_destroy_sibling_pending_login(system):
+    _, provider, client = system
+    login = client.get("/connections/login")
+    cb = path(provider.authorize(login.headers["location"]))
+
+    forged = client.get("/connections/callback?code=forged&state=wrong-state")
+    assert forged.status_code == 403 and "set-cookie" not in forged.headers
+
+    assert client.get(cb).status_code == 303
+    assert client.get("/connections/status").status_code == 200
+
+
+def test_pending_login_claim_is_atomic_across_workers(tmp_path):
+    first, second = BrowserStore(tmp_path / "browser"), BrowserStore(tmp_path / "browser")
+    sid = secrets.token_urlsafe(32)
+    state = "state-atomic-1"
+    assert first.save_pending(sid, state, {"next": "/connections/"}, expires=time.time() + 300)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda store: store.claim_pending(sid, state), [first, second]))
+    assert sum(r is not None for r in results) == 1
+    assert sum(r is None for r in results) == 1
+
+
+def test_pending_logins_per_session_are_bounded(system):
+    _, provider, client = system
+    callbacks = []
+    for _ in range(5):
+        resp = client.get("/connections/login")
+        callbacks.append(path(provider.authorize(resp.headers["location"])))
+    # The oldest (1st) was evicted by the 5th, while the 2nd..5th remain claimable.
+    assert client.get(callbacks[0]).status_code == 403
+    assert client.get(callbacks[1]).status_code == 303
+    assert client.get("/connections/status").status_code == 200
+
+
+def test_logout_revokes_in_flight_pending_logins(stepping):
+    auth, provider, client = stepping
+    assert sign_in(provider, client).status_code == 303
+    location = client.get("/connections/login?reauth=1").headers["location"]
+    pending_cookie = client.cookies[auth.cookie]
+    cb = path(provider.authorize(location))
+
+    assert client.post("/connections/logout", headers={"origin": auth.origin}).status_code == 200
+    client.cookies.set(auth.cookie, pending_cookie, domain="app.example.com", path="/")
+    assert client.get(cb).status_code == 403
+    assert client.get("/connections/status").status_code == 401
+
+
+def test_callback_rejection_logs_static_reason_without_protocol_values(system, caplog):
+    _, _, client = system
+    with caplog.at_level("WARNING", logger="signin_window.oidc"):
+        resp = client.get("/connections/callback?code=secret-code-123&state=secret-state-456")
+    assert resp.status_code == 403
+    assert "oidc_callback_rejected reason=already_consumed" in caplog.text
+    assert "secret-code-123" not in caplog.text
+    assert "secret-state-456" not in caplog.text
+
+
+def test_hard_refusal_revokes_family_and_blocks_concurrent_sibling_callback(system):
+    auth, provider, client = system
+    first = client.get("/connections/login")
+    second = client.get("/connections/login")
+    pending_cookie = client.cookies[auth.cookie]
+    cb1 = path(provider.authorize(first.headers["location"]))
+    cb2 = path(provider.authorize(second.headers["location"]))
+
+    # Callback 1 hits a provider-verified group refusal and revokes pending_cookie.
+    provider.tamper = {"groups": []}
+    assert client.get(cb1).status_code == 403
+    assert auth.store.is_revoked(pending_cookie)
+
+    # A racing sibling callback or save_if_not_revoked referencing pending_cookie is blocked.
+    assert not auth.store.save_if_not_revoked(secrets.token_urlsafe(32), {"sub": "subject-one"}, old_sid=pending_cookie)
+    client.cookies.set(auth.cookie, pending_cookie, domain="app.example.com", path="/")
+    provider.tamper = {}
+    assert client.get(cb2).status_code == 403
+    assert client.get("/connections/status").status_code == 401
+
+    # Fresh sign-in still works (has_active_sid mints a new cookie when presented with a revoked one).
+    assert sign_in(provider, client).status_code == 303
+    auth_cookie = client.cookies[auth.cookie]
+    assert auth_cookie != pending_cookie
+    assert client.get("/connections/status").status_code == 200
+
+
+def test_expired_pending_login_logs_expired_reason_and_logout_clears_pending_cookie(system, caplog):
+    auth, provider, client = system
+    start = time.time()
+    auth.store.clock = lambda: start
+    login = client.get("/connections/login")
+    cb = path(provider.authorize(login.headers["location"]))
+    auth.store.clock = lambda: start + 601
+    with caplog.at_level("WARNING", logger="signin_window.oidc"):
+        assert client.get(cb).status_code == 403
+    assert "oidc_callback_rejected reason=expired" in caplog.text
+
+    # Logout on a pending-only cookie clears the cookie header as well.
+    auth.store.clock = lambda: start + 700
+    client.get("/connections/login")
+    logged_out = client.post("/connections/logout", headers={"origin": auth.origin})
+    assert logged_out.status_code == 200
+    assert "Max-Age=0" in logged_out.headers.get("set-cookie", "")
+
+
+def test_save_pending_rejects_nan_and_evicts_deterministically_on_frozen_clock(tmp_path):
+    now = 1_700_000_000.0
+    store = BrowserStore(tmp_path / "browser", clock=lambda: now)
+    sid = secrets.token_urlsafe(32)
+    with pytest.raises(ValueError, match="bounds"):
+        store.save_pending(sid, "s-nan", {"next": "/"}, expires=float("nan"))
+    for i in range(5):
+        assert store.save_pending(sid, f"s-{i}", {"i": i}, expires=now + 600)
+    assert store.claim_pending(sid, "s-0") is None
+    assert store.claim_pending(sid, "s-1") == {"i": 1}

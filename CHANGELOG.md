@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.16.1] - 2026-11-29
+
+### Fixed
+
+- Store up to four bounded pending OIDC login attempts per browser cookie in a dedicated `pending_logins` table and atomically claim only the matching `(sid, state)` on callback, preventing overlapping `/connections/login` requests or forged callbacks from clobbering sibling in-flight sign-ins.
+- Refresh cookie `Max-Age` on `/connections/login` without rotating `sid`, revoke the session family on hard callback refusal, and emit static reason-code warnings (`oidc_callback_rejected reason=...`) without logging protocol values.
+
+### Upgrade
+
+- Action required: None.
+- Rollback: compatible with `v0.16.0`.
+
 ## [0.16.0] - 2026-11-28
 
 ### Added

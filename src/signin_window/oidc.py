@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import html
+import logging
 import math
 import os
 import re
@@ -49,22 +50,19 @@ PAGE_HEADERS = {
         "frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
     ),
 }
+_LOGGER = logging.getLogger(__name__)
 _SID = re.compile(r"[A-Za-z0-9_-]{43}\Z")
 _CLAIM = re.compile(r"[A-Za-z_][A-Za-z0-9_]{0,63}\Z")
 _MAX_AGE = 900
 #: How long a started sign-in may take at the identity provider before its callback is refused.
 _PENDING_SECONDS = 600
+#: Maximum concurrent pending sign-in attempts kept per browser cookie.
+_MAX_PENDING_PER_SESSION = 4
 #: A sign-in whose verified ``auth_time`` is at most this old already counts as a fresh confirmation.
 RECENT_AUTHENTICATION_SECONDS = 300
 
 
 _PENDING_KEYS = ("next", "reauth_started", "pending_expires")
-
-
-def _drop_pending(session):
-    """Forget an unfinished sign-in attempt without touching a verified identity."""
-    for key in [key for key in session if key in _PENDING_KEYS or key.startswith("_state_")]:
-        del session[key]
 
 
 def _label(value):
@@ -144,6 +142,12 @@ class BrowserStore:
                 "CREATE TABLE IF NOT EXISTS session_families (id TEXT PRIMARY KEY, family TEXT NOT NULL, expires REAL)"
             )
             db.execute("CREATE INDEX IF NOT EXISTS idx_session_families_family ON session_families(family)")
+            db.execute(
+                "CREATE TABLE IF NOT EXISTS pending_logins ("
+                "sid_digest TEXT NOT NULL, state_digest TEXT NOT NULL, data TEXT NOT NULL, expires REAL NOT NULL, "
+                "PRIMARY KEY (sid_digest, state_digest))"
+            )
+            db.execute("CREATE INDEX IF NOT EXISTS idx_pending_logins_expires ON pending_logins(expires)")
 
     @contextmanager
     def db(self):
@@ -190,8 +194,12 @@ class BrowserStore:
             db.execute("INSERT OR REPLACE INTO sessions VALUES (?,?,?)", (self.digest(sid), encoded, expires))
 
     def delete(self, sid):
+        if not isinstance(sid, str) or not _SID.fullmatch(sid):
+            return
+        dig = self.digest(sid)
         with self.db() as db:
-            db.execute("DELETE FROM sessions WHERE id=?", (self.digest(sid),))
+            db.execute("DELETE FROM sessions WHERE id=?", (dig,))
+            db.execute("DELETE FROM pending_logins WHERE sid_digest=?", (dig,))
 
     def revoke(self, sid):
         if not isinstance(sid, str) or not _SID.fullmatch(sid):
@@ -202,21 +210,22 @@ class BrowserStore:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT family FROM session_families WHERE id=?", (dig,)).fetchone()
             family = row[0] if row else None
+            members = (
+                [r[0] for r in db.execute("SELECT id FROM session_families WHERE family=?", (family,)).fetchall()]
+                if family
+                else []
+            )
             db.execute("DELETE FROM sessions WHERE id=?", (dig,))
+            db.execute("DELETE FROM pending_logins WHERE sid_digest=?", (dig,))
             db.execute("DELETE FROM revocations WHERE expires<=?", (now,))
             db.execute("DELETE FROM session_families WHERE expires<=?", (now,))
             db.execute("INSERT OR REPLACE INTO revocations VALUES (?,?)", (dig, now + _PENDING_SECONDS))
             if family:
                 db.execute("INSERT OR REPLACE INTO revocations VALUES (?,?)", (family, now + _PENDING_SECONDS))
-                members = [
-                    r[0] for r in db.execute("SELECT id FROM session_families WHERE family=?", (family,)).fetchall()
-                ]
                 for member_id in members:
                     db.execute("INSERT OR REPLACE INTO revocations VALUES (?,?)", (member_id, now + _PENDING_SECONDS))
-                db.execute(
-                    "DELETE FROM sessions WHERE id IN (SELECT id FROM session_families WHERE family=?)",
-                    (family,),
-                )
+                    db.execute("DELETE FROM pending_logins WHERE sid_digest=?", (member_id,))
+                    db.execute("DELETE FROM sessions WHERE id=?", (member_id,))
                 db.execute("DELETE FROM session_families WHERE family=?", (family,))
 
     def save_if_not_revoked(self, sid, data, old_sid=""):
@@ -244,6 +253,7 @@ class BrowserStore:
                 if revoked is not None:
                     return False
                 db.execute("DELETE FROM sessions WHERE id=?", (old_dig,))
+                db.execute("DELETE FROM pending_logins WHERE sid_digest=?", (old_dig,))
             if family is None:
                 family = "fam:" + secrets.token_urlsafe(18)
             else:
@@ -277,6 +287,84 @@ class BrowserStore:
                 "SELECT 1 FROM revocations WHERE id=? AND expires>?", (self.digest(sid), self.clock())
             ).fetchone()
         return row is not None
+
+    def has_active_sid(self, sid):
+        """True when ``sid`` is a valid, unrevoked cookie backing a live session or pending login."""
+        if not isinstance(sid, str) or not _SID.fullmatch(sid):
+            return False
+        now = self.clock()
+        dig = self.digest(sid)
+        with self.db() as db:
+            if db.execute("SELECT 1 FROM revocations WHERE id=? AND expires>?", (dig, now)).fetchone():
+                return False
+            fam = db.execute("SELECT family FROM session_families WHERE id=?", (dig,)).fetchone()
+            if fam and db.execute("SELECT 1 FROM revocations WHERE id=? AND expires>?", (fam[0], now)).fetchone():
+                return False
+            if db.execute("SELECT 1 FROM sessions WHERE id=? AND expires>?", (dig, now)).fetchone():
+                return True
+            if db.execute("SELECT 1 FROM pending_logins WHERE sid_digest=? AND expires>?", (dig, now)).fetchone():
+                return True
+        return False
+
+    def save_pending(self, sid, state, data, *, expires):
+        """Store one bounded pending OIDC attempt for ``(sid, state)`` without clobbering siblings."""
+        import json
+
+        if not isinstance(sid, str) or not _SID.fullmatch(sid):
+            raise ValueError("Invalid browser session reference")
+        if not isinstance(state, str) or not 1 <= len(state) <= 512:
+            raise ValueError("Invalid OIDC state")
+        if not isinstance(expires, int | float) or isinstance(expires, bool) or not math.isfinite(expires):
+            raise ValueError("Pending sign-in exceeds its bounds")
+        now = self.clock()
+        bounded_exp = min(now + _PENDING_SECONDS, float(expires))
+        encoded = json.dumps(data)
+        if not math.isfinite(bounded_exp) or bounded_exp <= now or len(encoded) > 65536:
+            raise ValueError("Pending sign-in exceeds its bounds")
+        dig = self.digest(sid)
+        state_dig = self.digest(state)
+        with self.db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if db.execute("SELECT 1 FROM revocations WHERE id=? AND expires>?", (dig, now)).fetchone():
+                return False
+            fam = db.execute("SELECT family FROM session_families WHERE id=?", (dig,)).fetchone()
+            if fam and db.execute("SELECT 1 FROM revocations WHERE id=? AND expires>?", (fam[0], now)).fetchone():
+                return False
+            if fam:
+                db.execute("UPDATE session_families SET expires=MAX(expires, ?) WHERE id=?", (bounded_exp, dig))
+            db.execute("DELETE FROM pending_logins WHERE expires<=?", (now,))
+            db.execute(
+                "DELETE FROM pending_logins WHERE sid_digest=? AND state_digest IN ("
+                "SELECT state_digest FROM pending_logins WHERE sid_digest=? "
+                "ORDER BY expires DESC, rowid DESC LIMIT -1 OFFSET ?)",
+                (dig, dig, _MAX_PENDING_PER_SESSION - 1),
+            )
+            db.execute(
+                "DELETE FROM pending_logins WHERE rowid IN ("
+                "SELECT rowid FROM pending_logins ORDER BY expires DESC, rowid DESC LIMIT -1 OFFSET 4095)"
+            )
+            db.execute(
+                "INSERT OR REPLACE INTO pending_logins VALUES (?,?,?,?)",
+                (dig, state_dig, encoded, bounded_exp),
+            )
+        return True
+
+    def claim_pending(self, sid, state):
+        """Atomically claim one pending OIDC attempt by ``(sid, state)`` across workers."""
+        import json
+
+        if not isinstance(sid, str) or not _SID.fullmatch(sid):
+            return None
+        if not isinstance(state, str) or not 1 <= len(state) <= 512:
+            return None
+        dig = self.digest(sid)
+        state_dig = self.digest(state)
+        with self.db() as db:
+            row = db.execute(
+                "DELETE FROM pending_logins WHERE sid_digest=? AND state_digest=? RETURNING data",
+                (dig, state_dig),
+            ).fetchone()
+        return json.loads(row[0]) if row else None
 
     def consume(self, sid):
         """Claim a pending callback once, including concurrent requests in other workers."""
@@ -480,17 +568,16 @@ class BrowserAuth:
 
     async def login(self, request: Request):
         destination = self._destination(request.query_params.get("next", self.home))
-        # Starting a sign-in never ends the current one: an abandoned, cancelled or refused attempt leaves the
-        # verified session usable, and a cross-site link to this page cannot sign anyone out.
-        if self.identity(request) is None:
-            request.session.clear()
-        else:
-            _drop_pending(request.session)
-        request.session["next"] = destination
-        request.session["pending_expires"] = self.store.clock() + _PENDING_SECONDS
+        # Starting a sign-in never ends the current one: an abandoned, cancelled, concurrent or refused attempt
+        # leaves the verified session and any sibling in-flight login states usable.
+        old = request.cookies.get(self.cookie, "")
+        minted = not self.store.has_active_sid(old)
+        sid = secrets.token_urlsafe(32) if minted else old
         step_up = request.query_params.get("reauth") == "1"
-        if step_up:
-            request.session["reauth_started"] = self.store.clock()
+        started_at = self.store.clock()
+        pending_expires = started_at + _PENDING_SECONDS
+        saved_session = request.scope["session"]
+        pending_session: dict = {}
         try:
             metadata = await self.client.load_server_metadata()
             if metadata.get("issuer") != self.config.issuer:
@@ -506,13 +593,38 @@ class BrowserAuth:
                     or (endpoint.scheme != "https" and not (local and endpoint.scheme == "http"))
                 ):
                     raise ValueError("identity endpoint must use HTTPS")
-            return await self.client.authorize_redirect(
-                request,
-                self.config.public_url + "/connections/callback",
-                **({"prompt": "login", "max_age": 0} if step_up else {}),
+            request.scope["session"] = pending_session
+            try:
+                response = await self.client.authorize_redirect(
+                    request,
+                    self.config.public_url + "/connections/callback",
+                    **({"prompt": "login", "max_age": 0} if step_up else {}),
+                )
+            finally:
+                request.scope["session"] = saved_session
+            state_keys = [key for key in pending_session if key.startswith("_state_identity_")]
+            if len(state_keys) != 1:
+                raise ValueError("missing OIDC state")
+            state_key = state_keys[0]
+            state = state_key.removeprefix("_state_identity_")
+            pending_payload = {
+                state_key: pending_session[state_key],
+                "next": destination,
+                "pending_expires": pending_expires,
+            }
+            if step_up:
+                pending_payload["reauth_started"] = started_at
+            if not self.store.save_pending(sid, state, pending_payload, expires=pending_expires):
+                raise ValueError("session revoked")
+            # Refresh cookie Max-Age with the same sid so step-ups or retries near expiry outlive _PENDING_SECONDS
+            # without rotating away sibling in-flight logins.
+            request.scope["pending_browser_cookie"] = sid
+            request.scope["pending_browser_cookie_max_age"] = (
+                _MAX_AGE + _PENDING_SECONDS if self.identity(request) is not None else _PENDING_SECONDS
             )
+            return response
         except Exception:
-            _drop_pending(request.session)
+            request.scope["keep_browser_session"] = True
             return HTMLResponse(
                 page(
                     "Sign-in is unavailable",
@@ -525,29 +637,43 @@ class BrowserAuth:
             )
 
     async def callback(self, request: Request):
-        destination = self._destination(request.session.get("next", self.home))
-        reauth_started = request.session.get("reauth_started")
-        signed_in = self.identity(request) is not None  # Read before the callback claims the stored row.
+        old = request.cookies.get(self.cookie, "")
+        state = request.query_params.get("state", "")
         claimed = refused = False
+        reason = "callback_error"
         try:
-            if not self.store.consume(request.cookies.get(self.cookie, "")):
+            if not isinstance(state, str) or not state:
+                reason = "missing_state"
+                raise ValueError("missing state")
+            pending_data = self.store.claim_pending(old, state)
+            if pending_data is None:
+                reason = "already_consumed"
                 raise ValueError("callback already consumed")
-            # The claimed row is gone; whatever this request keeps must be stored again under a new reference.
+            # The claimed pending attempt is gone; any verified session must be stored under a rotated reference.
             claimed = True
-            request.scope["rotate_browser_session"] = True
-            pending = request.session.get("pending_expires")
+            destination = self._destination(pending_data.get("next", self.home))
+            reauth_started = pending_data.get("reauth_started")
+            pending = pending_data.get("pending_expires")
             if (
                 not isinstance(pending, int | float)
                 or isinstance(pending, bool)
                 or not math.isfinite(pending)
                 or self.store.clock() > pending
             ):
+                reason = "expired"
                 raise ValueError("sign-in attempt expired")
-            token = await self.client.authorize_access_token(
-                request, claims_options={"iss": {"essential": True, "value": self.config.issuer}}, leeway=0
-            )
+            reason = "token_exchange"
+            saved_session = request.scope["session"]
+            request.scope["session"] = dict(pending_data)
+            try:
+                token = await self.client.authorize_access_token(
+                    request, claims_options={"iss": {"essential": True, "value": self.config.issuer}}, leeway=0
+                )
+            finally:
+                request.scope["session"] = saved_session
             # From here the provider has vouched for a person; refusing that identity ends any earlier session.
             refused = True
+            reason = "invalid_claims"
             if not isinstance(token, dict) or not isinstance(token.get("id_token"), str) or not token["id_token"]:
                 raise ValueError("verified id_token is required")
             info = token.get("userinfo")
@@ -564,8 +690,10 @@ class BrowserAuth:
                 raise ValueError("identity refused")
             expires = min(float(info["exp"]), self.store.clock() + _MAX_AGE)
             if not math.isfinite(expires) or expires <= self.store.clock():
+                reason = "identity_expired"
                 raise ValueError("identity expired")
             if self.config.required_group and self.config.required_group not in groups:
+                reason = "group_refused"
                 if self.on_group_refused is not None:
                     self.on_group_refused(
                         {
@@ -585,6 +713,7 @@ class BrowserAuth:
                 or authenticated < reauth_started - 5
                 or authenticated > self.store.clock() + 5
             ):
+                reason = "step_up_unverified"
                 raise ValueError("fresh authentication was not verified")
             now = self.store.clock()
             recent = (
@@ -611,20 +740,22 @@ class BrowserAuth:
             )
             if self.on_sign_in is not None:
                 refused = True  # A host refusal must not save the newly verified identity.
+                reason = "host_refused"
                 self.on_sign_in({k: v for k, v in request.session.items() if k != "_family"})
                 refused = False
             request.scope["rotate_browser_session"] = True
             return RedirectResponse(destination, status_code=303)
         except Exception:
-            if not claimed:
-                # Another request owns this row (or none exists): store nothing, so a concurrent outcome stands.
-                request.session.clear()
+            _LOGGER.warning("oidc_callback_rejected reason=%s", reason)
+            if not claimed or not refused:
+                # Either another request owns this pending state, or the attempt failed without a provider refusal:
+                # preserve any verified session and any sibling in-flight login states.
                 request.scope.pop("rotate_browser_session", None)
                 request.scope["keep_browser_session"] = True
-            elif refused or not signed_in:
-                request.session.clear()
             else:
-                _drop_pending(request.session)
+                request.session.clear()
+                self.store.revoke(old)
+                request.scope["rotate_browser_session"] = True
             return HTMLResponse(
                 page(
                     "We could not confirm your sign-in",
@@ -640,8 +771,11 @@ class BrowserAuth:
     async def logout(self, request: Request):
         if not self.origin_ok(request):
             return self.refused(request)
-        self.store.revoke(request.cookies.get(self.cookie, ""))
+        old = request.cookies.get(self.cookie, "")
+        self.store.revoke(old)
         request.session.clear()
+        if old:
+            request.scope["rotate_browser_session"] = True
         # Not the home page: a host that sends signed-out visitors straight to sign-in would sign them back in.
         return HTMLResponse(
             page(
@@ -675,7 +809,20 @@ class BrowserAuth:
             async def respond(message):
                 if message["type"] == "http.response.start":
                     data = scope["session"]
-                    if scope.get("keep_browser_session"):
+                    pending_cookie = scope.get("pending_browser_cookie")
+                    if pending_cookie:
+                        cookie = Response()
+                        cookie.set_cookie(
+                            auth.cookie,
+                            pending_cookie,
+                            max_age=scope.get("pending_browser_cookie_max_age", _PENDING_SECONDS),
+                            path="/",
+                            httponly=True,
+                            samesite="lax",
+                            secure=not auth.config.allow_loopback_http,
+                        )
+                        message.setdefault("headers", []).append((b"set-cookie", cookie.headers["set-cookie"].encode()))
+                    elif scope.get("keep_browser_session"):
                         pass  # Leave the stored row and the cookie exactly as they are.
                     elif data != original or scope.get("rotate_browser_session"):
                         saved = False
@@ -691,7 +838,7 @@ class BrowserAuth:
                         cookie.set_cookie(
                             auth.cookie,
                             sid if saved else "",
-                            max_age=_MAX_AGE if saved else 0,
+                            max_age=(_MAX_AGE + _PENDING_SECONDS) if saved else 0,
                             path="/",
                             httponly=True,
                             samesite="lax",
