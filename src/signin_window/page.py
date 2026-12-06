@@ -173,13 +173,29 @@ _PAGE = """<!doctype html><html lang=en><meta charset=utf-8>
 <meta name=referrer content=no-referrer>
 <title>{{TITLE}}</title>
 <style>
-:root{color-scheme:light;font:15px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif;color:#141414}
+:root{color-scheme:light dark;font:15px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif;color:#141414}
 html,body{margin:0;height:100%;background:#f4f4f4;overflow:hidden}
 body{display:flex;flex-direction:column;height:var(--signin-viewport-height,100dvh)}
 header{position:relative;flex-shrink:0;display:flex;align-items:center;gap:6px;padding:6px 10px 6px 16px;
  background:#fff;border-bottom:1px solid #ddd}
 .heading{flex:1;min-width:0}h1{font-size:16px;margin:0;overflow-wrap:anywhere}
 .bar{font-size:12px}#host{color:#1a7f37}#status{display:block;color:#4b4b4b}
+.saving-spinner{width:28px;height:28px;margin:0 auto 14px;border-radius:50%;border:3px solid rgba(128,128,128,.25);
+ border-top-color:currentColor;animation:sw-spin .85s linear infinite}
+@keyframes sw-spin{to{transform:rotate(360deg)}}
+@media (prefers-color-scheme:dark){
+ :root{color:#e6edf3}html,body,#view iframe{background:#0d1117}
+ header{background:#161b22;border-bottom-color:#30363d}
+ #host{color:#3fb950}#status{color:#8b949e}
+ #notice{background:#161b22;border-bottom-color:#30363d;color:#8b949e}
+ #layout-mismatch{background:#1c2d4a;border-bottom-color:#304f80;color:#dbeafe}
+ #signin-help[open] summary,header button:hover{background:#21262d}
+ #signin-help>div{background:#161b22;border-color:#30363d;box-shadow:0 8px 24px #0008}
+ button,.button{border-color:#30363d;background:#2f81f7;color:#fff}
+ header button{background:transparent;color:#e6edf3}
+ #recovery{background:#3b2e10;color:#f2cc60}
+ input{background:#0d1117;color:#e6edf3;border-color:#30363d}
+}
 body.viewer-active #status:not(.warn){position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
 #notice{flex-shrink:0;margin:0;padding:6px 16px;background:#f8f9fa;border-bottom:1px solid #e5e7eb;
  color:#4b5563;font-size:13px;line-height:1.35}
@@ -245,8 +261,12 @@ async function request(path, options = {}, allowEmpty = false) {
     catch (_) { const error = new Error('response'); error.status = response.status; throw error; }
     if (!result || typeof result.state !== 'string' ||
         !['ready', 'new', 'starting', 'waiting', 'saving', 'checking'].includes(result.state) &&
-        !Object.hasOwn(CONFIG.outcomes, result.state)) throw new Error('state');
-    if (!response.ok && !Object.hasOwn(CONFIG.outcomes, result.state)) throw new Error('response');
+        !Object.hasOwn(CONFIG.outcomes, result.state)) {
+      const error = new Error('state'); error.status = response.status; throw error;
+    }
+    if (!response.ok && !Object.hasOwn(CONFIG.outcomes, result.state)) {
+      const error = new Error('response'); error.status = response.status; throw error;
+    }
     return result;
   } finally { clearTimeout(timeout); }
 }
@@ -393,7 +413,19 @@ function show(s) {
     if (s.state === "saving") {
       const savingMsg = document.createElement("div");
       savingMsg.className = "msg";
-      savingMsg.textContent = CONFIG.text.saving;
+      const spinner = document.createElement("div");
+      spinner.className = "saving-spinner";
+      spinner.setAttribute("aria-hidden", "true");
+      const label = document.createElement("p");
+      label.textContent = CONFIG.text.saving;
+      savingMsg.append(spinner, label);
+      if (CONFIG.returnUrl) {
+        const back = document.createElement("a");
+        back.href = CONFIG.returnUrl;
+        back.className = "button";
+        back.textContent = "Back to Connections";
+        savingMsg.appendChild(back);
+      }
       $("view").appendChild(savingMsg);
     }
   }

@@ -67,7 +67,13 @@ VNC child, not that display, window manager, browser or persistent profile. The
 normal mode still creates an isolated Xvfb display per window.
 
 The window lifespan enforces expiry without requests and drains accepted saves
-on shutdown, within `save_seconds`. Synchronous runners must honor cancellation
+on shutdown, within `save_seconds`. Pass `on_window_release=callback` to
+`Windows(...)` to release external sidecar resources (for example, a file spool)
+when a window is abandoned, fails, expires, is evicted after `ENDED_TTL`, or is
+explicitly closed with `cancel_only=False` (including after `take()`). It is
+at-least-once, never fires on `take()` itself, runs outside the internal window
+lock, and logs/swallows callback exceptions so cleanup errors never disrupt the
+watchdog. Synchronous runners must honor cancellation
 and bound their I/O; a Python thread cannot be forcibly stopped. The relay
 lifespan reconciles completion without page polling; `relay.app()` installs it
 automatically. When mounting routes, install it explicitly in the parent lifespan.

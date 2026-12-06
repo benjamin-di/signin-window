@@ -200,3 +200,46 @@ def test_request_calls_a_consumers_own_route_with_the_bearer(tmp_path):
     finally:
         server.should_exit = True
         thread.join(5)
+
+
+def test_download_fetches_binary_with_bearer_size_cap_and_no_redirects(tmp_path):
+    from starlette.responses import RedirectResponse, Response
+    from starlette.routing import Route
+
+    payload = b"%PDF-1.4\nhello-binary\x00\xff"
+
+    async def get_file(request):
+        fid = request.path_params["fid"]
+        if fid == "ok":
+            return Response(content=payload, media_type="application/pdf")
+        if fid == "redir":
+            return RedirectResponse("http://evil.invalid/steal", status_code=302)
+        return Response(status_code=404)
+
+    windows = Windows(lambda window: None)
+    app = build_app(windows, token=TOKEN, novnc_dir=tmp_path, routes=[Route("/files/{fid}", get_file, methods=["GET"])])
+    port = free_port()
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error"))
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    try:
+        for _ in range(200):
+            if server.started:
+                break
+            time.sleep(0.02)
+        client = LoginClient(f"http://127.0.0.1:{port}", TOKEN)
+        assert client.download("/files/ok") == payload
+        with pytest.raises(LoginUnavailable, match="too large"):
+            client.download("/files/ok", max_bytes=4)
+        with pytest.raises(LoginUnavailable, match="download 302"):
+            client.download("/files/redir")
+        with pytest.raises(LoginUnavailable, match="download 404"):
+            client.download("/files/missing")
+        with pytest.raises(LoginUnavailable, match="download 401"):
+            LoginClient(f"http://127.0.0.1:{port}", "w" * 40).download("/files/ok")
+        for bad in ("files/ok", "/files/../ok", "//evil.example/ok"):
+            with pytest.raises(LoginUnavailable, match="bad path"):
+                client.download(bad)
+    finally:
+        server.should_exit = True
+        thread.join(5)

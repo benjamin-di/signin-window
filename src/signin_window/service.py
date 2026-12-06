@@ -198,6 +198,7 @@ class Windows:
         clock: Callable[[], float] = time.monotonic,
         display: str | None = None,
         save_seconds: float = 30,
+        on_window_release: Callable[[str], None] | None = None,
     ) -> None:
         if slots < 1 or slots > 9:
             raise ValueError("slots must be 1 to 9")
@@ -211,9 +212,32 @@ class Windows:
         self.lock, self.lock_wait = lock, lock_wait
         self.display_base, self.vnc_base = display_base, vnc_base
         self._clock = clock
+        self._on_window_release = on_window_release
+        self._pending_releases: list[str] = []
         self._windows: dict[str, Window] = {}
         self._cleanup_tasks: set[asyncio.Future[Any]] = set()
         self._guard = threading.Lock()
+
+    def _queue_release(self, window_id: str) -> None:
+        """Queue ``window_id`` for ``on_window_release`` (hold ``_guard``); no-op when no hook is set."""
+        if self._on_window_release is not None:
+            self._pending_releases.append(window_id)
+
+    def _flush_releases(self) -> None:
+        """Invoke ``on_window_release`` outside ``self._guard`` for every queued window id."""
+        if self._on_window_release is None:
+            return
+        while True:
+            with self._guard:
+                if not self._pending_releases:
+                    return
+                batch = list(self._pending_releases)
+                self._pending_releases.clear()
+            for window_id in batch:
+                try:
+                    self._on_window_release(window_id)
+                except Exception:
+                    log.warning("on_window_release callback failed for window %s", window_id[:6], exc_info=True)
 
     async def start(self, layout: str = "desktop", params: Mapping[str, Any] | None = None) -> Window:
         """Open a window; ``params["key"]``, if given, names what it signs in (an account, a site): a newer window
@@ -231,11 +255,16 @@ class Windows:
             used = {w.slot for w in self._windows.values() if w.state in ACTIVE}
             free = [slot for slot in range(self.slots) if slot not in used]
             if not free:
-                raise Busy()
-            now = self._clock()
-            window = Window(secrets.token_urlsafe(18), layout, free[0], now, now + self.limit, params, key,
-                            display_base=self.display_base, vnc_base=self.vnc_base)  # fmt: skip
-            self._windows[window.id] = window
+                raise_busy = True
+            else:
+                raise_busy = False
+                now = self._clock()
+                window = Window(secrets.token_urlsafe(18), layout, free[0], now, now + self.limit, params, key,
+                                display_base=self.display_base, vnc_base=self.vnc_base)  # fmt: skip
+                self._windows[window.id] = window
+        self._flush_releases()
+        if raise_busy:
+            raise Busy()
 
         async def _startup_display() -> None:
             try:
@@ -289,7 +318,9 @@ class Windows:
     def get(self, window_id: str) -> Window | None:
         with self._guard:
             self._reap()
-            return self._windows.get(window_id)
+            window = self._windows.get(window_id)
+        self._flush_releases()
+        return window
 
     def take(self, window_id: str) -> dict[str, Any] | None:
         """The handed-over session, once; the window is ``closed`` after that."""
@@ -297,13 +328,16 @@ class Windows:
             self._reap()
             window = self._windows.get(window_id)
             if window is None or window.state != "signed_in" or window.result is None:
-                return None
-            result, window.result = window.result, None
-            window.state, window.ended_at = "closed", self._clock()
-            return result
+                result = None
+            else:
+                result, window.result = window.result, None
+                window.state, window.ended_at = "closed", self._clock()
+        self._flush_releases()
+        return result
 
     async def close(self, window_id: str, *, cancel_only: bool = False) -> None:
         """Cancel a window that is still open, or drop a session nobody took (unless ``cancel_only``)."""
+        task: asyncio.Task[Any] | None = None
         with self._guard:
             window = self._windows.get(window_id)
             if window is None:
@@ -313,11 +347,14 @@ class Windows:
                     return
                 window.result = None
                 window.state, window.ended_at = "closed", self._clock()
-                return
-            if window.state not in ("starting", "waiting"):  # ended, or saving a finished sign-in
-                return
-            self._cancel(window)
-            task = window.task
+                self._queue_release(window.id)
+            elif window.state == "closed":
+                if not cancel_only:
+                    self._queue_release(window.id)
+            elif window.state in ("starting", "waiting"):  # ended, or saving a finished sign-in
+                self._cancel(window)
+                task = window.task
+        self._flush_releases()
         if task is not None and task is not asyncio.current_task():
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await asyncio.wait_for(asyncio.shield(task), timeout=10)
@@ -348,6 +385,7 @@ class Windows:
                 with self._guard:
                     self._reap()
                     has_active = any(w.state in ACTIVE for w in self._windows.values())
+                self._flush_releases()
                 await asyncio.sleep(0.1 if has_active else 0.5)
 
         watchdog = asyncio.create_task(supervise())
@@ -387,8 +425,10 @@ class Windows:
             elif window.state == "signed_in" and window.result_at is not None and now - window.result_at > RESULT_TTL:
                 window.result = None
                 window.state, window.ended_at = "expired", now
+                self._queue_release(window.id)
             elif window.state != "signed_in" and window.ended_at is not None and now - window.ended_at > ENDED_TTL:
                 self._windows.pop(window.id, None)
+                self._queue_release(window.id)
 
     # -- the runner ---------------------------------------------------------------------------------------------
 
@@ -472,6 +512,8 @@ class Windows:
                 window.result, window.result_at = result, now
             profiles = list(window.profiles)
             window.profiles.clear()
+            if state != "signed_in":
+                self._queue_release(window.id)
             return profiles
 
     def _cleanup_resources(self, window: Window, profiles: list[str]) -> None:
@@ -483,6 +525,7 @@ class Windows:
         profiles = self._claim_end(window, state, error, result)
         if profiles is None:
             return
+        self._flush_releases()
         self._cleanup_resources(window, profiles)
         log.info("window %s ended: %s%s", window.id[:6], state, f" ({window.error})" if window.error else "")
 
@@ -492,6 +535,7 @@ class Windows:
         profiles = self._claim_end(window, state, error, result)
         if profiles is None:
             return
+        self._flush_releases()
         cleanup = asyncio.ensure_future(asyncio.to_thread(self._cleanup_resources, window, profiles))
         self._cleanup_tasks.add(cleanup)
         cleanup.add_done_callback(self._cleanup_tasks.discard)

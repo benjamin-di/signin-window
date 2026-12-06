@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.18.0] - 2026-12-06
+
+### Added
+
+- Add optional `Windows(on_window_release=...)` public lifecycle hook for releasing external sidecar resources (for example, temporary file spools) outside the internal window lock with exception isolation.
+
+### Upgrade
+
+- Action required: None.
+- Rollback: compatible with `v0.17.1`.
+
 ## [0.17.1] - 2026-11-29
 
 ### Fixed

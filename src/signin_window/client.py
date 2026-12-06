@@ -24,6 +24,7 @@ STATIC = re.compile(r"(?:[A-Za-z0-9_-][A-Za-z0-9_.-]{0,80}/){0,4}[A-Za-z0-9_-][A
 TIMEOUT = 15
 MAX_BODY = 1024 * 1024
 MAX_STATIC = 4 * 1024 * 1024
+MAX_DOWNLOAD = 32 * 1024 * 1024
 
 
 class LoginUnavailable(Exception):
@@ -145,15 +146,26 @@ class LoginClient:
             raise LoginUnavailable("no token")
         return f"Bearer {token}"
 
-    def _raw(self, method: str, path: str, body: dict[str, Any] | None = None, limit: int = MAX_BODY):
+    def _raw(
+        self,
+        method: str,
+        path: str,
+        body: dict[str, Any] | None = None,
+        limit: int = MAX_BODY,
+        *,
+        timeout: float = TIMEOUT,
+    ):
+        headers = {"Authorization": self._authorization()}
+        if body is not None:
+            headers["Content-Type"] = "application/json"
         request = urllib.request.Request(  # noqa: S310 (base is checked to be http(s) in __init__)
             self.base + path,
             data=json.dumps(body).encode() if body is not None else None,
             method=method,
-            headers={"Authorization": self._authorization(), "Content-Type": "application/json"},
+            headers=headers,
         )
         try:
-            with self._opener.open(request, timeout=TIMEOUT) as response:
+            with self._opener.open(request, timeout=timeout) as response:
                 return response.status, response.read(limit + 1), response.headers.get("Content-Type", "")
         except urllib.error.HTTPError as err:
             return err.code, err.read(limit + 1), err.headers.get("Content-Type", "")
@@ -175,6 +187,20 @@ class LoginClient:
         if not path.startswith("/") or ".." in path or "//" in path:
             raise LoginUnavailable("bad path")
         return self._call(method, path, body)
+
+    def download(self, path: str, *, max_bytes: int = MAX_DOWNLOAD, timeout: float = 60.0) -> bytes:
+        """Download binary bytes from a custom login-service route with its bearer,
+        refusing redirects and capping size."""
+        if not path.startswith("/") or ".." in path or "//" in path:
+            raise LoginUnavailable("bad path")
+        if max_bytes <= 0:
+            raise ValueError("max_bytes must be positive")
+        status, raw, _ = self._raw("GET", path, limit=max_bytes, timeout=timeout)
+        if len(raw) > max_bytes:
+            raise LoginUnavailable("too large")
+        if status != 200:
+            raise LoginUnavailable(f"download {status}")
+        return raw
 
     @staticmethod
     def _id(window_id: str) -> str:
