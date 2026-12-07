@@ -537,6 +537,7 @@ def test_direct_view_stamps_only_its_owned_shell_without_changing_admission_or_s
         assert client.get(f"/view/{window_id}/state?t={view_token}").json() == {
             "state": "waiting",
             "host": "accounts.example.com",
+            "reopened": False,
         }
         assert client.get("/novnc/vnc.html").text == vendor
         assert client.get(f"/logins/{window_id}").status_code == 401
@@ -612,3 +613,517 @@ def test_cancelling_start_during_display_startup_stops_display_and_runner():
         assert all(w.ended_at is not None for w in windows._windows.values())
 
     asyncio.run(exercise())
+
+
+def test_reopen_from_saving_sets_waiting_new_deadline_and_public_reopened():
+    clock = Clock()
+    clock.now = 1000.0
+    window = service.Window("w" * 24, "desktop", 0, clock.now, clock.now + 60.0, _clock=clock, _limit=300.0)
+    window.waiting("accounts.example.com")
+    window.saving()
+    first_saving_at = window.saving_at
+    assert first_saving_at is not None
+    assert window.public()["reopened"] is False
+
+    clock.now = 1050.0
+    assert window.reopen(120) is True
+    assert window.state == "waiting"
+    assert window.deadline == 1170.0
+    assert window.saving_at is None
+    assert window.reopened is True
+    assert window.public()["reopened"] is True
+
+    # A runner cannot overwrite reopened via report().
+    window.report(reopened="no")
+    assert window.public()["reopened"] is True
+
+    # Calling saving() again restores saving, refreshes saving_at, and clears reopened.
+    time.sleep(0.005)
+    window.saving()
+    assert window.state == "saving"
+    assert window.saving_at is not None and window.saving_at > first_saving_at
+    assert window.reopened is False
+    assert window.public()["reopened"] is False
+
+
+def test_reopen_from_non_saving_states_is_a_noop_and_returns_false():
+    clock = Clock()
+    clock.now = 1000.0
+    for state in ("starting", "waiting", "signed_in", "connected", "expired", "cancelled", "failed"):
+        window = service.Window("w" * 24, "desktop", 0, clock.now, clock.now + 60.0, state=state, _clock=clock)
+        before_deadline = window.deadline
+        before_saving_at = window.saving_at
+        assert window.reopen(30) is False
+        assert window.state == state
+        assert window.deadline == before_deadline
+        assert window.saving_at == before_saving_at
+        assert window.reopened is False
+        assert window.public()["reopened"] is False
+
+
+def test_reopen_rejects_invalid_seconds_and_caps_at_service_limit():
+    clock = Clock()
+    clock.now = 1000.0
+    window = service.Window("w" * 24, "desktop", 0, clock.now, clock.now + 60.0, _clock=clock, _limit=180.0)
+    window.waiting("accounts.example.com")
+    window.saving()
+    for bad in (0, -1, -0.01, float("nan"), float("inf"), float("-inf"), True, False, "60", None):
+        with pytest.raises(ValueError):
+            window.reopen(bad)  # type: ignore[arg-type]
+    assert window.state == "saving"
+    assert window.reopened is False
+
+    # Cap at the service's window limit (180s).
+    clock.now = 1020.0
+    assert window.reopen(9999) is True
+    assert window.deadline == 1200.0
+
+
+def test_reopen_reap_respects_new_deadline_and_expires_after_it(tmp_path):
+    clock = Clock()
+    clock.now = 1000.0
+    phase = {"step": "wait1"}
+
+    async def runner(window):
+        window.waiting("accounts.example.com")
+        while phase["step"] == "wait1":
+            await asyncio.sleep(0.01)
+        window.saving()
+        while phase["step"] == "saving":
+            await asyncio.sleep(0.01)
+        assert window.reopen(120) is True
+        while not window.cancelled.is_set():
+            await asyncio.sleep(0.01)
+
+    windows = no_display(Windows(runner, minutes=5, clock=clock))
+    app = app_for(windows, tmp_path)
+    with TestClient(app) as client:
+        window_id = client.post("/logins", json={}, headers=AUTH).json()["id"]
+        poll(client, window_id, "waiting")
+        phase["step"] = "saving"
+        poll(client, window_id, "saving")
+
+        # Advance past the original 5-minute deadline while in saving, then reopen for 120s.
+        clock.now += 6 * 60
+        phase["step"] = "reopen"
+        body = poll(client, window_id, "waiting")
+        assert body["reopened"] is True
+
+        # _reap must NOT cancel the reopened window while inside its new 120s deadline.
+        clock.now += 60
+        assert client.get(f"/logins/{window_id}", headers=AUTH).json()["state"] == "waiting"
+
+        # Once past the new deadline, _reap cancels it and it ends expired.
+        clock.now += 61
+        assert poll(client, window_id, "expired")["state"] == "expired"
+
+
+@pytest.mark.parametrize("reopened", [False, True])
+def test_reopened_window_cancels_like_plain_waiting_on_cancel_only_and_same_key_start(tmp_path, reopened):
+    async def runner(window):
+        window.waiting("accounts.example.com")
+        if window.params.get("reopen"):
+            window.saving()
+            assert window.reopen(120) is True
+        while not window.cancelled.is_set():
+            await asyncio.sleep(0.01)
+
+    def start_params(body):
+        return {"key": body.get("account"), "reopen": bool(body.get("reopen"))}
+
+    app = app_for(no_display(Windows(runner, slots=2)), tmp_path, start_params=start_params)
+    with TestClient(app) as client:
+        # 1. POST /cancel (cancel_only=True) cancels both plain waiting and reopened waiting identically.
+        w1 = client.post("/logins", json={"account": "a", "reopen": reopened}, headers=AUTH).json()["id"]
+        body1 = poll(client, w1, "waiting")
+        assert body1["reopened"] is reopened
+        assert client.post(f"/logins/{w1}/cancel", headers=AUTH).status_code == 204
+        ended1 = poll(client, w1, "cancelled")
+        assert ended1["reopened"] is False
+
+        # 2. DELETE ?cancel_only=1 cancels both identically.
+        w2 = client.post("/logins", json={"account": "b", "reopen": reopened}, headers=AUTH).json()["id"]
+        body2 = poll(client, w2, "waiting")
+        assert body2["reopened"] is reopened
+        assert client.delete(f"/logins/{w2}?cancel_only=1", headers=AUTH).status_code == 204
+        ended2 = poll(client, w2, "cancelled")
+        assert ended2["reopened"] is False
+
+        # 3. Starting a new window for the same key cancels both identically.
+        w3 = client.post("/logins", json={"account": "c", "reopen": reopened}, headers=AUTH).json()["id"]
+        body3 = poll(client, w3, "waiting")
+        assert body3["reopened"] is reopened
+        other = client.post("/logins", json={"account": "c", "reopen": False}, headers=AUTH).json()["id"]
+        poll(client, other, "waiting")
+        ended3 = poll(client, w3, "cancelled")
+        assert ended3["reopened"] is False
+        assert client.delete(f"/logins/{other}", headers=AUTH).status_code == 204
+        poll(client, other, "cancelled")
+
+
+def test_live_view_refuses_saving_serves_reopened_waiting_and_refuses_second_saving(tmp_path):
+    phase = {"step": "wait1"}
+
+    async def vnc_server(reader, writer):
+        writer.write(b"RFB 003.008\n")
+        await writer.drain()
+        try:
+            await reader.read(100)
+        finally:
+            writer.close()
+
+    loop = asyncio.new_event_loop()
+    server = loop.run_until_complete(asyncio.start_server(vnc_server, "127.0.0.1", 0))
+    port = server.sockets[0].getsockname()[1]
+    thread = threading.Thread(target=loop.run_forever, daemon=True)
+    thread.start()
+
+    async def runner(window):
+        window.waiting("accounts.example.com")
+        while phase["step"] == "wait1":
+            await asyncio.sleep(0.01)
+        window.saving()
+        while phase["step"] == "saving1":
+            await asyncio.sleep(0.01)
+        assert window.reopen(120) is True
+        while phase["step"] == "reopen":
+            await asyncio.sleep(0.01)
+        window.saving()
+        while phase["step"] == "saving2":
+            await asyncio.sleep(0.01)
+        window.finish("connected")
+
+    try:
+        app = app_for(no_display(Windows(runner, vnc_base=port)), tmp_path)
+        with TestClient(app) as client:
+            started = client.post("/logins", json={}, headers=AUTH).json()
+            window_id, token = started["id"], started["view_token"]
+            poll(client, window_id, "waiting")
+
+            phase["step"] = "saving1"
+            poll(client, window_id, "saving")
+            with (
+                pytest.raises(WebSocketDisconnect),
+                client.websocket_connect(f"/logins/{window_id}/vnc?t={token}"),
+            ):
+                pass
+
+            phase["step"] = "reopen"
+            assert poll(client, window_id, "waiting")["reopened"] is True
+            with client.websocket_connect(f"/logins/{window_id}/vnc?t={token}") as ws:
+                assert ws.receive_bytes() == b"RFB 003.008\n"
+
+            phase["step"] = "saving2"
+            body = poll(client, window_id, "saving")
+            assert body["reopened"] is False
+            with (
+                pytest.raises(WebSocketDisconnect),
+                client.websocket_connect(f"/logins/{window_id}/vnc?t={token}"),
+            ):
+                pass
+
+            phase["step"] = "done"
+            poll(client, window_id, "connected")
+    finally:
+        loop.call_soon_threadsafe(loop.stop)
+        thread.join(2)
+
+
+def test_reopen_after_finish_returns_false_and_keeps_saving():
+    clock = Clock()
+    clock.now = 1000.0
+    window = service.Window("w" * 24, "desktop", 0, clock.now, clock.now + 60.0, _clock=clock, _limit=180.0)
+    window.waiting("accounts.example.com")
+    window.saving()
+    window.finish("connected")
+    before_deadline = window.deadline
+    assert window.reopen(60) is False
+    assert window.state == "saving"
+    assert window.reopened is False
+    assert window.deadline == before_deadline
+
+
+def test_reopen_is_synchronized_with_cancel_and_reap():
+    clock = Clock()
+    clock.now = 1000.0
+    reopen_in_clock = threading.Event()
+    cancel_done = threading.Event()
+    hook_thread_id: list[int] = []
+
+    def hooked_clock() -> float:
+        if hook_thread_id and threading.get_ident() == hook_thread_id[0]:
+            reopen_in_clock.set()
+            # Wait briefly to see if a concurrent cancel can interleave mid-reopen.
+            cancel_done.wait(0.05)
+        return clock.now
+
+    async def noop_runner(window):
+        return None
+
+    windows = no_display(Windows(noop_runner, minutes=5, clock=hooked_clock))
+
+    # Case 1: canceller holds windows._guard first; reopen() must block until cancel finishes and then return False.
+    w1 = service.Window("a" * 24, "desktop", 0, 1000.0, 1300.0, _clock=hooked_clock, _limit=300.0)
+    w1._guard = windows._guard  # type: ignore[attr-defined]
+    w1.waiting("accounts.example.com")
+    w1.saving()
+    results1: list[bool] = []
+    started1 = threading.Event()
+
+    def call_reopen1():
+        started1.set()
+        results1.append(w1.reopen(60))
+
+    with windows._guard:
+        t1 = threading.Thread(target=call_reopen1)
+        t1.start()
+        assert started1.wait(1.0)
+        windows._cancel(w1)
+    t1.join(timeout=2.0)
+    assert not t1.is_alive()
+    assert results1 == [False]
+    assert w1.state == "saving" and w1.reopened is False
+
+    # Case 2: reopen() enters first and calls clock(); concurrent _cancel() under _guard must not interleave.
+    cancel_fired_inside_clock = {"yes": False}
+
+    def observing_clock() -> float:
+        if hook_thread_id and threading.get_ident() == hook_thread_id[0]:
+            reopen_in_clock.set()
+            cancel_fired_inside_clock["yes"] = cancel_done.wait(0.05)
+        return clock.now
+
+    w2 = service.Window("b" * 24, "desktop", 0, 1000.0, 1300.0, _clock=observing_clock, _limit=300.0)
+    w2._guard = windows._guard  # type: ignore[attr-defined]
+    w2.waiting("accounts.example.com")
+    w2.saving()
+
+    def call_reopen2():
+        hook_thread_id.append(threading.get_ident())
+        w2.reopen(60)
+
+    def call_cancel2():
+        assert reopen_in_clock.wait(1.0)
+        with windows._guard:
+            windows._cancel(w2)
+        cancel_done.set()
+
+    t2 = threading.Thread(target=call_reopen2)
+    tc2 = threading.Thread(target=call_cancel2)
+    t2.start()
+    tc2.start()
+    t2.join(timeout=2.0)
+    tc2.join(timeout=2.0)
+    assert not t2.is_alive() and not tc2.is_alive()
+    assert cancel_fired_inside_clock["yes"] is False
+
+
+def test_reopen_bounds_count_and_granted_seconds_independent_of_clock():
+    assert service.MAX_REOPENS == 8
+
+    # 1. Sum-of-granted-seconds bound with a clock that never advances.
+    clock = Clock()
+    clock.now = 1000.0
+    window = service.Window("w" * 24, "desktop", 0, clock.now, clock.now + 60.0, _clock=clock, _limit=180.0)
+    window.waiting("accounts.example.com")
+    window.saving()
+
+    # First reopen: 100s requested out of 180s limit -> granted 100s (charged immediately).
+    assert window.reopen(100) is True
+    assert window.deadline == 1100.0
+    window.saving()  # clock did not advance
+
+    # Second reopen: 100s requested, only 80s remain -> capped at 80s (charged immediately).
+    assert window.reopen(100) is True
+    assert window.deadline == 1080.0
+    window.saving()  # clock still did not advance
+
+    # Granted-seconds sum is now 180s == limit: further reopen is refused.
+    assert window.reopen(1) is False
+    assert window.state == "saving"
+    assert window.reopened is False
+
+    # 2. MAX_REOPENS count bound with a clock that never advances and plenty of seconds remaining.
+    window2 = service.Window("x" * 24, "desktop", 0, clock.now, clock.now + 60.0, _clock=clock, _limit=900.0)
+    window2.waiting("accounts.example.com")
+    window2.saving()
+    for _ in range(service.MAX_REOPENS):
+        assert window2.reopen(10) is True
+        assert window2.deadline == 1010.0
+        window2.saving()
+    assert window2.reopen(10) is False
+    assert window2.state == "saving"
+    assert window2.reopened is False
+
+
+def test_close_all_blocks_reopen_during_shutdown_and_ends_window():
+    async def exercise():
+        entered_saving = asyncio.Event()
+        allow_reopen = asyncio.Event()
+        reopen_attempted = asyncio.Event()
+        reopen_result: list[bool] = []
+
+        async def runner(window):
+            window.waiting("accounts.example.com")
+            window.saving()
+            entered_saving.set()
+            await allow_reopen.wait()
+            reopen_result.append(window.reopen(120))
+            reopen_attempted.set()
+            await asyncio.Event().wait()
+
+        windows = no_display(Windows(runner, save_seconds=0.05))
+        window = await windows.start()
+        await asyncio.wait_for(entered_saving.wait(), timeout=2)
+
+        orig_close = windows.close
+
+        async def hooked_close(window_id: str, *, cancel_only: bool = False) -> None:
+            await orig_close(window_id, cancel_only=cancel_only)
+            allow_reopen.set()
+            await asyncio.wait_for(reopen_attempted.wait(), timeout=2)
+
+        windows.close = hooked_close  # type: ignore[method-assign]
+        await asyncio.wait_for(windows.close_all(), timeout=2)
+
+        assert reopen_result == [False]
+        assert window.ended_at is not None
+        assert window.state == "cancelled"
+        assert window.reopened is False
+
+    asyncio.run(exercise())
+
+
+def test_window_positional_construction_matches_0_18_0_field_order():
+    ev = threading.Event()
+    w = service.Window(
+        "id-1",
+        "desktop",
+        0,
+        100.0,
+        200.0,
+        {"k": "v"},
+        "acct",
+        "waiting",
+        "accounts.example.com",
+        None,
+        {"extra": "1"},
+        None,
+        None,
+        150.0,
+        175.0,
+        [],
+        [],
+        None,
+        ev,
+        "tok-123",
+        91,
+        5991,
+        92,
+        5992,
+        ("connected", None),
+    )
+    assert w.saving_at == 150.0
+    assert w.ended_at == 175.0
+    assert w.cancelled is ev
+    assert w.view_token == "tok-123"
+    assert w.display_number == 92
+    assert w.vnc_number == 5992
+    assert w._outcome == ("connected", None)
+    assert w.reopened is False
+
+
+def test_direct_view_state_includes_reopened_flag(tmp_path):
+    phase = {"step": "saving"}
+
+    async def runner(window):
+        window.waiting("accounts.example.com")
+        window.saving()
+        while phase["step"] == "saving":
+            await asyncio.sleep(0.01)
+        assert window.reopen(120) is True
+        while phase["step"] == "reopen":
+            await asyncio.sleep(0.01)
+        window.saving()
+        window.finish("connected")
+
+    app = app_for(no_display(Windows(runner)), tmp_path)
+    with TestClient(app) as client:
+        started = client.post("/logins", json={}, headers=AUTH).json()
+        wid, token = started["id"], started["view_token"]
+        poll(client, wid, "saving")
+        assert client.get(f"/view/{wid}/state?t={token}").json() == {
+            "state": "saving",
+            "host": "accounts.example.com",
+            "reopened": False,
+        }
+        phase["step"] = "reopen"
+        poll(client, wid, "waiting")
+        assert client.get(f"/view/{wid}/state?t={token}").json() == {
+            "state": "waiting",
+            "host": "accounts.example.com",
+            "reopened": True,
+        }
+        phase["step"] = "done"
+        poll(client, wid, "connected")
+        assert client.get(f"/view/{wid}/state?t={token}").json() == {
+            "state": "connected",
+            "host": "accounts.example.com",
+            "reopened": False,
+        }
+
+
+def test_reopened_resets_to_false_on_every_window_ending(tmp_path):
+    clock = Clock()
+    clock.now = 1000.0
+    mode = {"action": "expire"}
+
+    async def runner(window):
+        window.waiting("accounts.example.com")
+        window.saving()
+        assert window.reopen(60) is True
+        if mode["action"] == "finish":
+            window.finish("connected")
+            return None
+        if mode["action"] in ("take", "close_signed_in"):
+            return {"cookie": "ok"}
+        while not window.cancelled.is_set():
+            await asyncio.sleep(0.01)
+        return None
+
+    app = app_for(no_display(Windows(runner, minutes=5, clock=clock)), tmp_path)
+    with TestClient(app) as client:
+        # 1. Expired
+        mode["action"] = "expire"
+        wid = client.post("/logins", json={}, headers=AUTH).json()["id"]
+        assert poll(client, wid, "waiting")["reopened"] is True
+        clock.now += 61
+        assert poll(client, wid, "expired")["reopened"] is False
+
+        # 2. Cancelled (forced DELETE)
+        mode["action"] = "cancel"
+        wid = client.post("/logins", json={}, headers=AUTH).json()["id"]
+        assert poll(client, wid, "waiting")["reopened"] is True
+        assert client.delete(f"/logins/{wid}", headers=AUTH).status_code == 204
+        assert poll(client, wid, "cancelled")["reopened"] is False
+
+        # 3. Finished (runner finish())
+        mode["action"] = "finish"
+        wid = client.post("/logins", json={}, headers=AUTH).json()["id"]
+        assert poll(client, wid, "connected")["reopened"] is False
+
+        # 4. Taken (POST /result -> closed)
+        mode["action"] = "take"
+        wid = client.post("/logins", json={}, headers=AUTH).json()["id"]
+        assert poll(client, wid, "signed_in")["reopened"] is False
+        assert client.post(f"/logins/{wid}/result", headers=AUTH).status_code == 200
+        assert client.get(f"/logins/{wid}", headers=AUTH).json()["state"] == "closed"
+        assert client.get(f"/logins/{wid}", headers=AUTH).json()["reopened"] is False
+
+        # 5. Closed (DELETE on signed_in -> closed)
+        mode["action"] = "close_signed_in"
+        wid = client.post("/logins", json={}, headers=AUTH).json()["id"]
+        assert poll(client, wid, "signed_in")["reopened"] is False
+        assert client.delete(f"/logins/{wid}", headers=AUTH).status_code == 204
+        assert client.get(f"/logins/{wid}", headers=AUTH).json()["state"] == "closed"
+        assert client.get(f"/logins/{wid}", headers=AUTH).json()["reopened"] is False

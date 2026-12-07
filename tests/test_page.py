@@ -154,3 +154,11 @@ def test_pagetext_preserves_090_positional_constructor():
     assert text.reconnect is True and text.auto_start is True and text.return_url == "/connections/"
     assert text.notice == ""
     assert "<title>Connect Ride</title>" in render(text, "sam")
+
+
+def test_reopened_status_text_is_configured_and_substitutes_placeholders():
+    default_cfg = config(render(PageText(service="Example"), "sam"))
+    assert default_cfg["text"]["reopened"] == "The site asks for one more confirmation. Complete it below."
+    custom = PageText(service="Shop & Co", reopened="{service} needs a code for {label}.")
+    custom_cfg = config(render(custom, "sam"))
+    assert custom_cfg["text"]["reopened"] == "Shop & Co needs a code for sam."

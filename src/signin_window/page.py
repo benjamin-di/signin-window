@@ -83,6 +83,8 @@ class PageText:
     identity: PageIdentity | None = None
     #: Optional concise inline guidance shown while the remote window is active (plain text, escaped).
     notice: str = ""
+    #: Status line shown when the runner reopens the live view for another confirmation after saving began.
+    reopened: str = "The site asks for one more confirmation. Complete it below."
 
     def with_outcomes(self, **outcomes: str) -> PageText:
         """A copy with more (or other) outcome messages."""
@@ -132,6 +134,7 @@ def render(text: PageText, label: str | None) -> str:
         "text": {
             "starting": text.plain(text.starting, label),
             "waiting": text.plain(text.waiting, label),
+            "reopened": text.plain(text.reopened, label),
             "saving": text.plain(text.saving, label),
             "checking": "Checking the connection…",
         },
@@ -196,7 +199,8 @@ header{position:relative;flex-shrink:0;display:flex;align-items:center;gap:6px;p
  #recovery{background:#3b2e10;color:#f2cc60}
  input{background:#0d1117;color:#e6edf3;border-color:#30363d}
 }
-body.viewer-active #status:not(.warn){position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+body.viewer-active #status:not(.warn):not(.reopened){position:absolute;width:1px;height:1px;overflow:hidden;
+ clip-path:inset(50%)}
 #notice{flex-shrink:0;margin:0;padding:6px 16px;background:#f8f9fa;border-bottom:1px solid #e5e7eb;
  color:#4b5563;font-size:13px;line-height:1.35}
 #layout-mismatch{flex-shrink:0;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;
@@ -312,6 +316,7 @@ function finish(html) {
   activeLayout = "";
   closingActive = false;
   pendingRestart = false;
+  $("status").classList.remove("reopened");
   $("recovery").hidden = true;
   $("view").replaceChildren(); viewer = false;
   document.body.classList.remove('viewer-active');
@@ -389,8 +394,10 @@ function show(s) {
   if (typeof s.can_restart === "boolean") canRestart = s.can_restart;
   else if (s.state === "waiting") canRestart = true;
   closingActive = Boolean(s.closing) && ["starting", "waiting"].includes(s.state);
+  const reopened = Boolean(s.reopened) && s.state === "waiting" && !closingActive;
   if (closingActive || s.state === "saving") cancelGen += 1;
   $("status").classList.remove("warn");
+  $("status").classList.toggle("reopened", reopened);
   if (!cancellationUncertain) $("recovery").hidden = true;
   const ended = outcome(s);
   if (ended !== null) {
@@ -406,7 +413,7 @@ function show(s) {
   if (s.host) $("host").textContent = (secure && secure.test(s.host) ? "🔒 " : "") + s.host;
   $("status").textContent = closingActive
     ? (pendingRestart ? "Restarting sign-in…" : "Closing previous sign-in…")
-    : (CONFIG.text[s.state] || "");
+    : (reopened ? CONFIG.text.reopened : (CONFIG.text[s.state] || ""));
   if (s.state === "saving" || closingActive) {
     $("view").replaceChildren(); viewer = false;
     document.body.classList.remove('viewer-active');
@@ -481,6 +488,7 @@ async function begin(skipBeforeStart = false) {
   canRestart = false;
   closingActive = false;
   pendingRestart = false;
+  $("status").classList.remove("reopened");
   $("intro").hidden = true;
   document.querySelector("header .bar").hidden = false;
   $("status").textContent = CONFIG.text.starting;

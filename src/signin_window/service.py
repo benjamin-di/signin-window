@@ -28,6 +28,7 @@ import contextlib
 import hmac
 import inspect
 import logging
+import math
 import os
 import re
 import secrets
@@ -69,6 +70,7 @@ RESULT_TTL = 5 * 60  # a handed-over session waits this long to be taken, then i
 ENDED_TTL = 5 * 60  # an ended window stays readable this long
 STATE = re.compile(r"[a-z][a-z0-9_]{0,39}\Z")
 MAX_INFO = 200  # characters per public info field
+MAX_REOPENS = 8  # maximum number of times a single window may reopen from saving
 
 
 class Busy(Exception):
@@ -77,9 +79,9 @@ class Busy(Exception):
 
 @dataclass
 class Window:
-    """One sign-in window. Runners use ``env``, ``temp_profile``, ``waiting``, ``at``, ``report``, ``finish`` and
-    ``cancelled``; ``params`` holds what the caller asked for when it started the window (validated by the
-    service's ``start_params``)."""
+    """One sign-in window. Runners use ``env``, ``temp_profile``, ``waiting``, ``saving``, ``reopen``, ``at``,
+    ``report``, ``finish`` and ``cancelled``; ``params`` holds what the caller asked for when it started the window
+    (validated by the service's ``start_params``)."""
 
     id: str
     layout: str
@@ -109,6 +111,13 @@ class Window:
     display_number: int | None = None
     vnc_number: int | None = None
     _outcome: tuple[str, str | None] | None = field(default=None, repr=False)
+    reopened: bool = False
+    _clock: Callable[[], float] = field(default=time.monotonic, repr=False)
+    _limit: float = field(default=15 * 60, repr=False)
+    _guard: threading.Lock = field(default_factory=threading.Lock, repr=False)
+    _reopen_count: int = field(default=0, repr=False)
+    _reopen_granted: float = field(default=0.0, repr=False)
+    _shutting_down: threading.Event = field(default_factory=threading.Event, repr=False)
 
     @property
     def display(self) -> str:
@@ -136,37 +145,80 @@ class Window:
 
     def waiting(self, host: str = "") -> None:
         """The sign-in page is up: the live view opens."""
-        if host:
-            self.at(host)
-        if self.state == "starting":
-            self.state = "waiting"
+        with self._guard:
+            if host:
+                self.host = str(host)[:100]
+            if self.state == "starting":
+                self.state = "waiting"
 
     def saving(self) -> None:
         """The person has signed in; the runner is now keeping the session. The live view closes, and closing the
         window no longer interrupts the runner (the sign-in is done)."""
-        if self.state in ("starting", "waiting"):
-            self.state = "saving"
-            self.saving_at = time.monotonic()
+        with self._guard:
+            if self.state in ("starting", "waiting"):
+                self.saving_at = time.monotonic()
+                self.reopened = False
+                self.state = "saving"
+
+    def reopen(self, seconds: float) -> bool:
+        """The runner needs the person again while keeping the session (the site asks for another confirmation):
+        the live view opens again as an ordinary ``waiting`` window with ``reopened: True`` and a new deadline.
+        Each window allows at most ``MAX_REOPENS`` reopens and at most the service's window limit (``minutes * 60``)
+        in total granted seconds (each grant is ``min(seconds, limit - already granted)``, charged in full when
+        granted regardless of how long the view stays open). Returns ``False`` once either bound is exhausted, the
+        window is not ``saving``, or the service is shutting down."""
+        if (
+            isinstance(seconds, bool)
+            or not isinstance(seconds, int | float)
+            or not math.isfinite(seconds)
+            or seconds <= 0
+        ):
+            raise ValueError("seconds must be a finite positive number")
+        with self._guard:
+            if (
+                self.state != "saving"
+                or self.cancelled.is_set()
+                or self.ended_at is not None
+                or self._outcome is not None
+                or self._shutting_down.is_set()
+            ):
+                return False
+            remaining = float(self._limit) - self._reopen_granted
+            if self._reopen_count >= MAX_REOPENS or remaining <= 0:
+                return False
+            now = self._clock()
+            grant = min(float(seconds), remaining)
+            self._reopen_count += 1
+            self._reopen_granted += grant
+            self.deadline = now + grant
+            self.saving_at = None
+            self.reopened = True
+            self.state = "waiting"
+            return True
 
     def at(self, host: str) -> None:
         """The host the window shows now (the page tells the person where they are)."""
-        self.host = str(host)[:100]
+        with self._guard:
+            self.host = str(host)[:100]
 
     def report(self, **fields: object) -> None:
         """Public fields for the caller (``GET /logins/{id}``), such as the account a kept session belongs to."""
-        for name, value in fields.items():
-            if STATE.match(name) and name not in ("id", "state", "host", "error", "layout"):
-                self.info[name] = str(value)[:MAX_INFO]
+        with self._guard:
+            for name, value in fields.items():
+                if STATE.match(name) and name not in ("id", "state", "host", "error", "layout", "reopened"):
+                    self.info[name] = str(value)[:MAX_INFO]
 
     def finish(self, state: str, error: str | None = None) -> None:
         """End with a final state of the runner's own (a kept session: ``"connected"``, ``"wrong_account"``, ...)."""
         if not STATE.match(state) or state in (*ACTIVE, "signed_in"):
             raise ValueError(f"not a final state: {state!r}")
-        self._outcome = (state, error)
+        with self._guard:
+            self._outcome = (state, error)
 
     def public(self) -> dict[str, Any]:
-        return {**self.info, "id": self.id, "state": self.state, "host": self.host, "error": self.error,
-                "layout": self.layout}  # fmt: skip
+        with self._guard:
+            return {**self.info, "id": self.id, "state": self.state, "host": self.host, "error": self.error,
+                    "layout": self.layout, "reopened": self.reopened}  # fmt: skip
 
     def view_ok(self, token: str) -> bool:
         return secrets.compare_digest(token or "", self.view_token)
@@ -217,6 +269,7 @@ class Windows:
         self._windows: dict[str, Window] = {}
         self._cleanup_tasks: set[asyncio.Future[Any]] = set()
         self._guard = threading.Lock()
+        self._shutting_down = threading.Event()
 
     def _queue_release(self, window_id: str) -> None:
         """Queue ``window_id`` for ``on_window_release`` (hold ``_guard``); no-op when no hook is set."""
@@ -250,7 +303,7 @@ class Windows:
             self._reap()
             if key is not None:
                 for other in self._windows.values():
-                    if other.key == key and other.state in ("starting", "waiting"):  # a saving one finishes
+                    if other.key == key and other.state in ("starting", "waiting"):
                         self._cancel(other)
             used = {w.slot for w in self._windows.values() if w.state in ACTIVE}
             free = [slot for slot in range(self.slots) if slot not in used]
@@ -260,7 +313,9 @@ class Windows:
                 raise_busy = False
                 now = self._clock()
                 window = Window(secrets.token_urlsafe(18), layout, free[0], now, now + self.limit, params, key,
-                                display_base=self.display_base, vnc_base=self.vnc_base)  # fmt: skip
+                                display_base=self.display_base, vnc_base=self.vnc_base, _clock=self._clock,
+                                _limit=self.limit, _guard=self._guard,
+                                _shutting_down=self._shutting_down)  # fmt: skip
                 self._windows[window.id] = window
         self._flush_releases()
         if raise_busy:
@@ -279,8 +334,11 @@ class Windows:
             window.task = task
 
             def _ensure_ended(finished: asyncio.Task[Any]) -> None:
-                if window.ended_at is None:
-                    self._end(window, "expired" if self._clock() > window.deadline else "cancelled")
+                with self._guard:
+                    ended = window.ended_at is not None
+                    expired = self._clock() > window.deadline
+                if not ended:
+                    self._end(window, "expired" if expired else "cancelled")
 
             task.add_done_callback(_ensure_ended)
             if window.cancelled.is_set() and not task.done():
@@ -331,7 +389,7 @@ class Windows:
                 result = None
             else:
                 result, window.result = window.result, None
-                window.state, window.ended_at = "closed", self._clock()
+                window.state, window.ended_at, window.reopened = "closed", self._clock(), False
         self._flush_releases()
         return result
 
@@ -346,12 +404,12 @@ class Windows:
                 if cancel_only:
                     return
                 window.result = None
-                window.state, window.ended_at = "closed", self._clock()
+                window.state, window.ended_at, window.reopened = "closed", self._clock(), False
                 self._queue_release(window.id)
             elif window.state == "closed":
                 if not cancel_only:
                     self._queue_release(window.id)
-            elif window.state in ("starting", "waiting"):  # ended, or saving a finished sign-in
+            elif window.state in ("starting", "waiting"):
                 self._cancel(window)
                 task = window.task
         self._flush_releases()
@@ -360,15 +418,40 @@ class Windows:
                 await asyncio.wait_for(asyncio.shield(task), timeout=10)
 
     async def close_all(self) -> None:
+        with self._guard:
+            self._shutting_down.set()
         for window_id in list(self._windows):
             await self.close(window_id)
-        saving = [w for w in self._windows.values() if w.state == "saving" and w.task is not None]
+        with self._guard:
+            saving = [w for w in self._windows.values() if w.state == "saving" and w.task is not None]
         if saving:
-            tasks = [w.task for w in saving]
+            by_task = {w.task: w for w in saving if w.task is not None}
+            tasks = list(by_task)
             _, pending = await asyncio.wait(tasks, timeout=self.save_seconds)
-            for task in pending:
-                task.cancel()
+            with self._guard:
+                for task in pending:
+                    self._cancel(by_task[task])
             await asyncio.gather(*tasks, return_exceptions=True)
+        while self._cleanup_tasks:
+            await asyncio.gather(*(asyncio.shield(t) for t in list(self._cleanup_tasks)), return_exceptions=True)
+        while True:
+            with self._guard:
+                remaining = [w for w in self._windows.values() if w.ended_at is None]
+                tasks = []
+                for w in remaining:
+                    self._cancel(w)
+                    if w.task is not None and not w.task.done():
+                        tasks.append(w.task)
+            if not remaining:
+                break
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
+            with self._guard:
+                still_unended = [
+                    w for w in self._windows.values() if w.ended_at is None and (w.task is None or w.task.done())
+                ]
+            for w in still_unended:
+                await self._end_async(w, "cancelled")
         while self._cleanup_tasks:
             await asyncio.gather(*(asyncio.shield(t) for t in list(self._cleanup_tasks)), return_exceptions=True)
 
@@ -424,7 +507,7 @@ class Windows:
                 self._cancel(window)
             elif window.state == "signed_in" and window.result_at is not None and now - window.result_at > RESULT_TTL:
                 window.result = None
-                window.state, window.ended_at = "expired", now
+                window.state, window.ended_at, window.reopened = "expired", now, False
                 self._queue_release(window.id)
             elif window.state != "signed_in" and window.ended_at is not None and now - window.ended_at > ENDED_TTL:
                 self._windows.pop(window.id, None)
@@ -463,17 +546,23 @@ class Windows:
                 result = await self.runner(window)
             else:
                 result = await self._in_thread(window)
-            if window._outcome is not None:
-                await self._end_async(window, *window._outcome)
-            elif isinstance(result, dict) and not window.cancelled.is_set():
+            with self._guard:
+                outcome = window._outcome
+                cancelled = window.cancelled.is_set()
+            if outcome is not None:
+                await self._end_async(window, *outcome)
+            elif isinstance(result, dict) and not cancelled:
                 await self._end_async(window, "signed_in", result=result)
             else:
                 await self._end_async(window, "failed", window.error or "no_session")
         except asyncio.CancelledError:
-            if window._outcome is not None:  # it finished all the same (a kept session being saved)
-                await self._end_async(window, *window._outcome)
+            with self._guard:
+                outcome = window._outcome
+                expired = self._clock() > window.deadline
+            if outcome is not None:  # it finished all the same (a kept session being saved)
+                await self._end_async(window, *outcome)
             else:
-                await self._end_async(window, "expired" if self._clock() > window.deadline else "cancelled")
+                await self._end_async(window, "expired" if expired else "cancelled")
         except Exception as exc:
             log.warning("window %s failed: %s", window.id[:6], type(exc).__name__)
             await self._end_async(window, "failed", window.error or type(exc).__name__)
@@ -494,7 +583,8 @@ class Windows:
         try:
             return await asyncio.shield(worker)
         except asyncio.CancelledError:
-            window.cancelled.set()
+            with self._guard:
+                window.cancelled.set()
             await asyncio.wait({worker})
             with contextlib.suppress(Exception):
                 worker.result()  # retrieve a cooperative runner's cancellation failure
@@ -507,6 +597,7 @@ class Windows:
             if window.ended_at is not None:
                 return None
             now = self._clock()
+            window.reopened = False
             window.state, window.error, window.ended_at = state, error or window.error, now
             if result is not None:
                 window.result, window.result_at = result, now
@@ -662,6 +753,7 @@ history.replaceState(null, '', location.pathname);  // keep the token out of the
 const ws = (location.protocol === 'https:' ? 'wss' : 'ws') + '://' + location.host;
 let rfb = null, failures = 0;
 const status = document.getElementById('status');
+const defaultStatus = status.textContent;
 async function poll() {
   let s = null;
   try {
@@ -678,9 +770,14 @@ async function poll() {
     return;
   }
   if (s.host) document.getElementById('url').textContent = s.host;
-  if (s.state === 'waiting' && !rfb) {
-    rfb = new RFB(document.getElementById('screen'), `${ws}/logins/${id}/vnc?t=${encodeURIComponent(t)}`);
-    rfb.scaleViewport = true; rfb.resizeSession = false; rfb.focusOnClick = true;
+  if (s.state === 'waiting') {
+    if (!rfb) {
+      rfb = new RFB(document.getElementById('screen'), `${ws}/logins/${id}/vnc?t=${encodeURIComponent(t)}`);
+      rfb.scaleViewport = true; rfb.resizeSession = false; rfb.focusOnClick = true;
+    }
+    status.textContent = s.reopened
+      ? 'The site asks for one more confirmation.'
+      : defaultStatus;
   }
   if (s.state === 'saving') {
     if (rfb) { rfb.disconnect(); rfb = null; }
@@ -824,7 +921,8 @@ def build_app(
         window = viewable(request.path_params["id"], request.query_params.get("t", ""))
         if window is None:
             return JSONResponse({"state": "unknown"})
-        return JSONResponse({"state": window.state, "host": window.host})
+        with window._guard:
+            return JSONResponse({"state": window.state, "host": window.host, "reopened": window.reopened})
 
     async def vnc(ws: WebSocket) -> None:
         window = viewable(ws.path_params["id"], ws.query_params.get("t", ""))

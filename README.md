@@ -300,8 +300,16 @@ A window ends in one of two ways:
   to read) and calls `window.finish("connected")`, or another final state of its own such as `"wrong_account"`.
   `window.report(account=...)` adds public fields to the window's state. Once the person is signed in, call
   `window.saving()` while you keep the session: the live view closes and closing the window no longer interrupts
-  you. Pass a `lock` to `Windows` if a keeper uses the same profile, and `windows.close_key(key)` closes every
-  window of an account you remove.
+  you. If the site asks for another confirmation (such as a code or app approval) while saving, call
+  `window.reopen(seconds)` to return the window to `waiting` with `reopened: true` in its public state and a new
+  deadline. A reopened window is an ordinary `waiting` window in every other respect: closing, replacing, cancelling,
+  restarting or expiring it works just like any `waiting` window and discards the runner's work in progress. Each
+  window allows at most `MAX_REOPENS` (8) reopens and at most the service's window limit (`minutes * 60`) in total
+  granted seconds; each grant is `min(seconds, limit - already granted)` and is charged in full when granted,
+  independent of how long the view stays open. `reopen()` returns `False` once either bound is exhausted, the window
+  is not `saving`, or the service is shutting down; call `window.saving()` again once the confirmation finishes. Pass
+  a `lock` to `Windows` if a keeper uses the same profile, and `windows.close_key(key)` closes every window of an
+  account you remove.
 
 A runner can be a plain function too (it runs in a thread and should watch `window.cancelled`), or a command:
 `signin_window.child.run_child(window, argv)` runs it on the window's display and follows its progress lines
@@ -391,8 +399,17 @@ Hooks run one at a time, in a worker thread:
 
 `link.show(name=...)` adds public fields to the link's state, which the page's messages can use (`{name}`).
 
+If the login service reopens a `saving` window (`Window.reopen(seconds)`), the relay keeps the window's view token
+for the life of the window so the reopened `waiting` window can be bridged again without re-issuing the token
+(bridging still requires `waiting` and the token; the token is cleared on close, replace, expiry and completion and
+never appears in public state, a page, a log line or a `repr`), and exposes `reopened: true` in `Link.public()` while
+`waiting` so the page can show `PageText.reopened`. In every other respect a reopened window behaves like any
+`waiting` window: closing, replacing, cancelling or restarting it cancels the window and discards the runner's work
+in progress. Upgrade the relay before any runner calls `Window.reopen()`, because an older relay drops the view token
+on `saving` and cannot show a reopened window.
+
 `PageText` holds everything the page says (`{service}` and `{label}` work in all of it): `service`, `title`,
-`help_html`, `intro_html`, `button`, `secure_host` (a host it matches gets a padlock), `starting`, `waiting`, `saving`, `outcomes` (state ->
+`help_html`, `intro_html`, `button`, `secure_host` (a host it matches gets a padlock), `starting`, `waiting`, `reopened`, `saving`, `outcomes` (state ->
 message; `with_outcomes(...)` adds your own) and `script_extra` (it may define `window.signinBeforeStart`, an async
 function that must return true before a window opens, for an invite code the person enters first, say).
 `auto_start=True` opens the window as the page loads, without the intro and its button (a reloaded `reconnect` page

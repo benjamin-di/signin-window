@@ -11,6 +11,7 @@ import pytest
 
 from signin_window.connections import PageIdentity
 from signin_window.page import PageText, render
+from signin_window.service import VIEW_PAGE
 
 sync_api = pytest.importorskip("playwright.sync_api")
 
@@ -1187,3 +1188,119 @@ def test_lost_cancel_response_still_restarts_and_live_replacement_clears_pending
     check_btn.click()
     browser_page.get_by_role("heading", name="Sign-in cancelled", exact=True).wait_for(timeout=5000)
     assert calls2 == ["cancel"]
+
+
+def test_reopened_waiting_restores_viewer_shows_dedicated_status_and_controls(browser_page):
+    current = {"body": {"state": "saving", "host": "accounts.example.com", "layout": "desktop", "can_restart": True}}
+    custom_reopened = "Example asks for one more confirmation. Complete it below."
+
+    def serve(route):
+        path = urlsplit(route.request.url).path
+        if path == urlsplit(LINK).path:
+            route.fulfill(
+                content_type="text/html",
+                body=render(
+                    PageText(
+                        service="Example",
+                        reconnect=True,
+                        reopened="{service} asks for one more confirmation. Complete it below.",
+                    ),
+                    "Sam",
+                ),
+            )
+        elif path.endswith("/state"):
+            route.fulfill(content_type="application/json", body=json.dumps(current["body"]))
+        else:
+            route.abort()
+
+    browser_page.set_viewport_size({"width": 390, "height": 844})
+    browser_page.route("**/*", serve)
+    browser_page.goto(LINK)
+
+    # 1. Saving: no iframe, saving status shown, restart and cancel hidden.
+    browser_page.wait_for_function("() => document.getElementById('status').textContent.includes('Saving')")
+    assert browser_page.locator("iframe").count() == 0
+    restart_btn = browser_page.get_by_role("button", name="Restart sign-in", exact=True)
+    cancel_btn = browser_page.get_by_role("button", name="Cancel sign-in", exact=True)
+    assert not restart_btn.is_visible()
+    assert not cancel_btn.is_visible()
+
+    # 2. Reopened waiting: iframe comes back, dedicated status text is visible, and cancel/restart controls
+    #    behave normally for a waiting window.
+    current["body"] = {
+        "state": "waiting",
+        "host": "accounts.example.com",
+        "layout": "desktop",
+        "can_restart": True,
+        "reopened": True,
+    }
+    browser_page.locator("iframe").wait_for(timeout=5000)
+    status = browser_page.locator("#status")
+    browser_page.wait_for_function(
+        "expected => document.getElementById('status').textContent === expected",
+        arg=custom_reopened,
+        timeout=5000,
+    )
+    assert status.bounding_box()["height"] > 12
+    assert status.evaluate("e => getComputedStyle(e).clipPath") == "none"
+    assert restart_btn.is_visible()
+    assert cancel_btn.is_visible()
+    assert browser_page.locator("#layout-mismatch").is_visible()
+
+    # 3. Second saving: iframe removed again, saving status restored, controls hidden.
+    current["body"] = {
+        "state": "saving",
+        "host": "accounts.example.com",
+        "layout": "desktop",
+        "can_restart": True,
+        "reopened": False,
+    }
+    browser_page.wait_for_function(
+        "() => document.getElementById('status').textContent.includes('Saving')", timeout=5000
+    )
+    assert browser_page.locator("iframe").count() == 0
+    assert not restart_btn.is_visible()
+    assert not cancel_btn.is_visible()
+
+
+def test_direct_view_reopened_waiting_restores_viewer_and_resets_status(browser_page):
+    current = {"body": {"state": "waiting", "host": "accounts.example.com", "reopened": False}}
+
+    def serve(route):
+        url = urlsplit(route.request.url)
+        if url.path == "/view/win-1":
+            route.fulfill(content_type="text/html", body=VIEW_PAGE.replace("{{TITLE}}", "Sign in"))
+        elif url.path == "/view/win-1/state":
+            route.fulfill(content_type="application/json", body=json.dumps(current["body"]))
+        elif url.path == "/novnc/core/rfb.js":
+            route.fulfill(
+                content_type="text/javascript",
+                body="""export default class RFB {
+                  constructor(screen, url) {
+                    window.rfbCount = (window.rfbCount || 0) + 1;
+                    screen.textContent = 'rfb-' + window.rfbCount;
+                  }
+                  disconnect() { window.rfbDisconnects = (window.rfbDisconnects || 0) + 1; }
+                }""",
+            )
+        else:
+            route.abort()
+
+    browser_page.route("**/*", serve)
+    browser_page.goto("https://app.example/view/win-1?t=tok-1")
+    browser_page.wait_for_function("() => window.rfbCount === 1", timeout=5000)
+    assert browser_page.locator("#status").text_content() == "Sign in as you usually do. This page finishes by itself."
+
+    # Saving disconnects RFB and shows saving status.
+    current["body"] = {"state": "saving", "host": "accounts.example.com", "reopened": False}
+    browser_page.wait_for_function(
+        "() => document.getElementById('status').textContent.includes('Saving')", timeout=5000
+    )
+    assert browser_page.evaluate("window.rfbDisconnects") == 1
+
+    # Reopened waiting reconnects RFB and replaces saving status with dedicated reopened text.
+    current["body"] = {"state": "waiting", "host": "accounts.example.com", "reopened": True}
+    browser_page.wait_for_function("() => window.rfbCount === 2", timeout=5000)
+    browser_page.wait_for_function(
+        "() => document.getElementById('status').textContent.includes('one more confirmation')", timeout=5000
+    )

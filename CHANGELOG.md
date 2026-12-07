@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.19.0] - 2026-12-07
+
+### Added
+
+- Add `Window.reopen(seconds)` so a runner in `saving` can hand the live view back to the person as an ordinary `waiting` window with `reopened: true` in `Window.public()`, `/view/{id}/state` and `Link.public()` (reserved from `Link.show()`) and a new deadline. Each window allows at most `MAX_REOPENS` (8) reopens and at most the service's window limit (`minutes * 60`) in total granted seconds (each grant is `min(seconds, limit - already granted)`, charged in full when granted); `reopen()` returns `False` once either bound is exhausted, the window is not `saving`, or `Windows.close_all()` shutdown has begun. In every other respect a reopened window behaves like any `waiting` window: closing, replacing, cancelling, restarting or expiring it discards the runner's work in progress.
+- Keep the window's view token on `Link` for the life of the window in `Relay` (cleared on close, replace, expiry and completion; never in public state, a page, a log line or a `repr`) so a reopened `waiting` window can be bridged again without re-issuing the token while bridging still requires `waiting` and the token.
+- Add `PageText.reopened` and update the sign-in page (and direct `/view/{id}` page) to restore the live view when a window reopens from `saving` to `waiting` and show the dedicated reopened status line while keeping normal `waiting` cancel and restart controls.
+
+### Upgrade
+
+- Action required: none for callers that do not call `Window.reopen()`. Before any runner calls `Window.reopen()`, upgrade the relay side: a relay older than this release drops the view token on `saving` and cannot show a reopened window.
+- Rollback: compatible with `v0.18.0` once no runner calls `Window.reopen()`.
+
 ## [0.18.0] - 2026-12-06
 
 ### Added

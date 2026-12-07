@@ -3,6 +3,9 @@ window's end runs the consumer's hook, whose state the link takes; the session n
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
+import threading
 import time
 
 import pytest
@@ -11,10 +14,11 @@ from starlette.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
 from signin_window import relay as relay_module
-from signin_window.client import LoginBusy, LoginUnavailable
+from signin_window.client import LocalBackend, LoginBusy, LoginUnavailable
 from signin_window.connections import PageIdentity
 from signin_window.page import PageText
 from signin_window.relay import Link, LinkLimited, Relay
+from signin_window.service import Windows
 
 VNC_HTML = b"<!doctype html><html><head><script type=module>import UI from './app/ui.js';</script></head></html>"
 SESSION = {"cookies": [{"name": "sid", "value": "s3cret-cookie"}]}
@@ -625,3 +629,441 @@ def test_relay_forwards_host_identity_to_owned_pages_only(backend):
         assert 'data-source-revision="abcdef1234567890"' in unavailable.text
         assert "v" * 24 not in unavailable.text
         assert "s3cret-cookie" not in unavailable.text
+
+
+def test_reopened_is_in_public_and_not_settable_via_show(relay, http, backend):
+    standalone = Link("x" * 32, "k", 0.0, 1.0, "https://example.com/x")
+    standalone.show(reopened=True, state="connected", name="Sam")
+    assert standalone.public() == {"name": "Sam", "state": "ready", "host": ""}
+
+    link = relay.create("alice")
+    start(http, link)
+    assert "reopened" not in state(http, link)
+    backend.states["window-0000000000"] = {"state": "saving", "host": "accounts.example.com"}
+    assert "reopened" not in state(http, link)
+    backend.states["window-0000000000"] = {"state": "waiting", "host": "accounts.example.com", "reopened": True}
+    assert state(http, link)["reopened"] is True
+    assert link.public()["reopened"] is True
+    backend.states["window-0000000000"] = {"state": "saving", "host": "accounts.example.com", "reopened": False}
+    assert "reopened" not in state(http, link)
+
+
+def test_real_relay_and_windows_reopen_bridges_again_and_refuses_saving_and_revoked(tmp_path):
+    """Real Windows + LocalBackend + Relay: bridge works across saving -> reopen -> saving, and refuses
+    saving, second saving, fenced, closed, and viewer-revoked links."""
+
+    async def vnc_server(reader, writer):
+        writer.write(b"RFB 003.008\n")
+        await writer.drain()
+        try:
+            await reader.read(100)
+        finally:
+            writer.close()
+
+    vnc_loop = asyncio.new_event_loop()
+    server = vnc_loop.run_until_complete(asyncio.start_server(vnc_server, "127.0.0.1", 0))
+    vnc_port = server.sockets[0].getsockname()[1]
+    vnc_thread = threading.Thread(target=vnc_loop.run_forever, daemon=True)
+    vnc_thread.start()
+
+    phases: dict[str, str] = {}
+
+    async def runner(window):
+        key = window.params["key"]
+        window.waiting("accounts.example.com")
+        while phases.get(key) == "wait1" and not window.cancelled.is_set():
+            await asyncio.sleep(0.01)
+        if window.cancelled.is_set():
+            return None
+        window.saving()
+        while phases.get(key) == "saving1" and not window.cancelled.is_set():
+            await asyncio.sleep(0.01)
+        if window.cancelled.is_set():
+            return None
+        assert window.reopen(120) is True
+        while phases.get(key) == "reopen" and not window.cancelled.is_set():
+            await asyncio.sleep(0.01)
+        if window.cancelled.is_set():
+            return None
+        window.saving()
+        while phases.get(key) == "saving2" and not window.cancelled.is_set():
+            await asyncio.sleep(0.01)
+        if not window.cancelled.is_set():
+            window.finish("connected")
+        return None
+
+    def wait_state(client, link, target):
+        deadline = time.monotonic() + 3.0
+        body = {}
+        while time.monotonic() < deadline:
+            body = client.get(f"/connect/{link.id}/state").json()
+            if body.get("state") == target:
+                return body
+            time.sleep(0.01)
+        raise AssertionError(f"never {target}: {body}")
+
+    windows = Windows(runner, slots=4, minutes=5, vnc_base=vnc_port, save_seconds=1.0)
+    windows.start_display = lambda window: None
+    windows.stop_display = lambda window: None
+    holder: dict[str, Relay] = {}
+
+    @contextlib.asynccontextmanager
+    async def lifespan(app):
+        backend = LocalBackend(windows, tmp_path)
+        relay = Relay(backend, "https://example.com/connect")
+        holder["relay"] = relay
+        app.router.routes.extend(relay.routes("/connect"))
+        async with windows.lifespan():
+            yield
+
+    try:
+        app = Starlette(lifespan=lifespan)
+        with TestClient(app) as client:
+            try:
+                relay = holder["relay"]
+
+                # 1. Full happy path: waiting -> saving -> reopen -> saving -> connected.
+                phases["alice"] = "wait1"
+                link = relay.create("alice", params={"key": "alice"})
+                client.post(f"/connect/{link.id}/start", json={"layout": "desktop"})
+                first = wait_state(client, link, "waiting")
+                assert "reopened" not in first and first["can_restart"] is True
+                token = link.view_token
+                assert token is not None
+                assert token not in repr(link) and token not in str(link.public())
+                with client.websocket_connect(f"/connect/{link.id}/vnc") as ws:
+                    assert ws.receive_bytes() == b"RFB 003.008\n"
+
+                # Saving: live view refused, token never leaks.
+                phases["alice"] = "saving1"
+                saving1 = wait_state(client, link, "saving")
+                assert "reopened" not in saving1
+                assert link.view_token == token  # kept privately so reopen can bridge
+                assert token not in repr(link) and token not in str(link.public())
+                assert token not in client.get(f"/connect/{link.id}").text
+                with pytest.raises(WebSocketDisconnect), client.websocket_connect(f"/connect/{link.id}/vnc"):
+                    pass
+
+                # Reopen: bridges again with the same token; reopened=True and can_restart=True.
+                phases["alice"] = "reopen"
+                reopened = wait_state(client, link, "waiting")
+                assert reopened["reopened"] is True and reopened["can_restart"] is True
+                assert link.view_token == token
+                assert token not in repr(link) and token not in str(link.public())
+                assert token not in client.get(f"/connect/{link.id}").text
+                with client.websocket_connect(f"/connect/{link.id}/vnc") as ws:
+                    assert ws.receive_bytes() == b"RFB 003.008\n"
+
+                # Transiently fenced link refuses bridge while fenced.
+                link._drain_fences = 1
+                try:
+                    with pytest.raises(WebSocketDisconnect), client.websocket_connect(f"/connect/{link.id}/vnc"):
+                        pass
+                finally:
+                    link._drain_fences = 0
+
+                # Second saving: bridge refused again and reopened cleared.
+                phases["alice"] = "saving2"
+                saving2 = wait_state(client, link, "saving")
+                assert "reopened" not in saving2
+                with pytest.raises(WebSocketDisconnect), client.websocket_connect(f"/connect/{link.id}/vnc"):
+                    pass
+
+                # Completion clears token and reopened.
+                phases["alice"] = "done"
+                done = wait_state(client, link, "connected")
+                assert "reopened" not in done
+                assert link.view_token is None
+
+                # 2. Closed (replaced) link during saving cancels backend window on reopen and refuses bridge.
+                phases["bob"] = "wait1"
+                bob = relay.create("bob", params={"key": "bob"})
+                client.post(f"/connect/{bob.id}/start", json={"layout": "desktop"})
+                wait_state(client, bob, "waiting")
+                bob_wid = bob.window_id
+                assert bob_wid is not None
+                phases["bob"] = "saving1"
+                wait_state(client, bob, "saving")
+                relay.create("bob", params={"key": "bob"})
+                assert bob.closed is True and bob.view_token is None
+                phases["bob"] = "reopen"
+                deadline = time.monotonic() + 3.0
+                while (w := windows.get(bob_wid)) is not None and w.state != "waiting":
+                    assert time.monotonic() < deadline
+                    time.sleep(0.01)
+                relay.tick()
+                assert bob.state == "cancelled" and bob.window_id is None
+                assert bob.id not in relay._retired
+                assert bob.view_token is None
+                deadline = time.monotonic() + 3.0
+                while (w := windows.get(bob_wid)) is not None and w.state != "cancelled":
+                    assert time.monotonic() < deadline
+                    time.sleep(0.01)
+                assert w is not None and w.state == "cancelled"
+                with pytest.raises(WebSocketDisconnect), client.websocket_connect(f"/connect/{bob.id}/vnc"):
+                    pass
+
+                # 3. Viewer-revoked link (_retire(force=False) during saving) cancels backend window on reopen.
+                phases["carol"] = "wait1"
+                carol = relay.create("carol", params={"key": "carol"})
+                client.post(f"/connect/{carol.id}/start", json={"layout": "desktop"})
+                wait_state(client, carol, "waiting")
+                carol_wid = carol.window_id
+                assert carol_wid is not None
+                phases["carol"] = "saving1"
+                wait_state(client, carol, "saving")
+                relay._retire(carol, force=False)
+                assert carol.viewer_revoked is True and carol.view_token is None
+                phases["carol"] = "reopen"
+                deadline = time.monotonic() + 3.0
+                while (w := windows.get(carol_wid)) is not None and w.state != "waiting":
+                    assert time.monotonic() < deadline
+                    time.sleep(0.01)
+                relay.tick()
+                assert carol.state == "cancelled" and carol.window_id is None
+                assert carol.id not in relay._retired
+                assert carol.view_token is None
+                deadline = time.monotonic() + 3.0
+                while (w := windows.get(carol_wid)) is not None and w.state != "cancelled":
+                    assert time.monotonic() < deadline
+                    time.sleep(0.01)
+                assert w is not None and w.state == "cancelled"
+                with pytest.raises(WebSocketDisconnect), client.websocket_connect(f"/connect/{carol.id}/vnc"):
+                    pass
+            finally:
+                phases.clear()
+    finally:
+        vnc_loop.call_soon_threadsafe(vnc_loop.stop)
+        vnc_thread.join(2)
+
+
+@pytest.mark.parametrize("reopened", [False, True])
+def test_real_relay_and_windows_reopen_cancels_like_plain_waiting(tmp_path, reopened):
+    """Real Windows + LocalBackend + Relay: a reopened window is cancelled by replace, cancel,
+    cancel(for_restart), drain_and_purge, and same-key create+start identically to a plain waiting window."""
+
+    def _run_scenario(action: str) -> None:
+        window_ids: list[str] = []
+
+        async def runner(window):
+            window.waiting("accounts.example.com")
+            if window.params.get("do_reopen"):
+                window.saving()
+                assert window.reopen(120) is True
+            window_ids.append(window.id)
+            while not window.cancelled.is_set():
+                await asyncio.sleep(0.005)
+            return None
+
+        windows = Windows(runner, slots=2, minutes=5)
+        windows.start_display = lambda window: None
+        windows.stop_display = lambda window: None
+        holder: dict[str, Relay] = {}
+
+        @contextlib.asynccontextmanager
+        async def lifespan(app):
+            backend = LocalBackend(windows, tmp_path)
+            relay = Relay(backend, "https://example.com/connect")
+            holder["relay"] = relay
+            app.router.routes.extend(relay.routes("/connect"))
+            async with windows.lifespan():
+                yield
+
+        app = Starlette(lifespan=lifespan)
+        with TestClient(app) as client:
+            relay = holder["relay"]
+            link = relay.create("alice", params={"key": "alice", "do_reopen": reopened})
+            client.post(f"/connect/{link.id}/start", json={"layout": "desktop"})
+            deadline = time.monotonic() + 3.0
+            body = {}
+            while time.monotonic() < deadline:
+                body = client.get(f"/connect/{link.id}/state").json()
+                if body.get("state") == "waiting" and bool(body.get("reopened")) is reopened:
+                    break
+                time.sleep(0.01)
+            assert body.get("state") == "waiting"
+            assert bool(body.get("reopened")) is reopened
+            assert body.get("can_restart") is True
+            wid = window_ids[0]
+
+            if action == "replace":
+                res = relay.replace("alice")
+                assert res.outcome == "created"
+                assert res.link is not None and res.link is not link
+                assert link.state == "cancelled" and link.reopened is False
+            elif action == "cancel":
+                assert client.post(f"/connect/{link.id}/cancel").status_code == 204
+                assert link.state == "cancelled" and link.reopened is False
+            elif action == "cancel_for_restart":
+                resp = client.post(f"/connect/{link.id}/cancel", json={"for_restart": True})
+                assert resp.status_code == 200
+                assert resp.json()["state"] == "cancelled"
+                assert "reopened" not in resp.json()
+            elif action == "drain_and_purge":
+                res = relay.drain_and_purge("alice")
+                assert res.preserved == ()
+                assert res.still_open == ()
+                assert link in res.purged
+                assert link.state == "cancelled" and link.reopened is False
+            elif action == "create_and_start_replacement":
+                new_link = relay.create("alice", params={"key": "alice", "do_reopen": False})
+                client.post(f"/connect/{new_link.id}/start", json={"layout": "desktop"})
+                deadline = time.monotonic() + 3.0
+                while client.get(f"/connect/{new_link.id}/state").json()["state"] != "waiting":
+                    assert time.monotonic() < deadline
+                    time.sleep(0.01)
+                relay._retire(new_link, force=True)
+
+            deadline = time.monotonic() + 3.0
+            while (w := windows.get(wid)) is not None and w.state != "cancelled":
+                assert time.monotonic() < deadline
+                time.sleep(0.01)
+            assert w is not None and w.state == "cancelled" and w.reopened is False
+
+    for action in (
+        "replace",
+        "cancel",
+        "cancel_for_restart",
+        "drain_and_purge",
+        "create_and_start_replacement",
+    ):
+        _run_scenario(action)
+
+
+@pytest.mark.parametrize("case", ["expired", "replaced", "cancel_race"])
+def test_closed_or_revoked_saving_link_cancels_backend_window_on_reopen(tmp_path, case):
+    """A link closed or viewer-revoked during saving must cancel its backend window automatically
+    once the runner reopens it, freeing the slot on a 1-slot service."""
+    now = [1000.0]
+    phase = ["wait1"]
+
+    async def runner(window):
+        if window.params.get("second"):
+            window.waiting("accounts.example.com")
+            while not window.cancelled.is_set():
+                await asyncio.sleep(0.005)
+            return None
+        window.waiting("accounts.example.com")
+        while phase[0] == "wait1" and not window.cancelled.is_set():
+            await asyncio.sleep(0.005)
+        if window.cancelled.is_set():
+            return None
+        window.saving()
+        while phase[0] == "saving1" and not window.cancelled.is_set():
+            await asyncio.sleep(0.005)
+        if window.cancelled.is_set():
+            return None
+        assert window.reopen(120) is True
+        while not window.cancelled.is_set():
+            await asyncio.sleep(0.005)
+        return None
+
+    windows = Windows(runner, slots=1, minutes=5, save_seconds=1.0)
+    windows.start_display = lambda window: None
+    windows.stop_display = lambda window: None
+    holder: dict[str, Relay] = {}
+
+    @contextlib.asynccontextmanager
+    async def lifespan(app):
+        backend = LocalBackend(windows, tmp_path)
+        relay = Relay(backend, "https://example.com/connect", link_ttl=60, clock=lambda: now[0])
+        holder["relay"] = relay
+        app.router.routes.extend(relay.routes("/connect"))
+        async with windows.lifespan():
+            yield
+
+    app = Starlette(lifespan=lifespan)
+    with TestClient(app) as client:
+        relay = holder["relay"]
+        link = relay.create("alice", params={"key": "alice"})
+        client.post(f"/connect/{link.id}/start", json={"layout": "desktop"})
+        deadline = time.monotonic() + 3.0
+        while client.get(f"/connect/{link.id}/state").json()["state"] != "waiting":
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        wid = link.window_id
+        assert wid is not None
+
+        # Enter saving on backend.
+        phase[0] = "saving1"
+        deadline = time.monotonic() + 3.0
+        while (w := windows.get(wid)) is not None and w.state != "saving":
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+
+        if case == "expired":
+            deadline = time.monotonic() + 3.0
+            while client.get(f"/connect/{link.id}/state").json()["state"] != "saving":
+                assert time.monotonic() < deadline
+                time.sleep(0.01)
+            now[0] += 61.0
+            relay.tick()
+            assert link.closed is True and link.view_token is None
+            assert link.id in relay._retired
+        elif case == "replaced":
+            deadline = time.monotonic() + 3.0
+            while client.get(f"/connect/{link.id}/state").json()["state"] != "saving":
+                assert time.monotonic() < deadline
+                time.sleep(0.01)
+            relay.create("alice", params={"key": "alice"})
+            assert link.closed is True and link.view_token is None
+            assert link.id in relay._retired
+        elif case == "cancel_race":
+            # Relay still thinks link is waiting while backend is already saving; cancel races saving.
+            assert link.state == "waiting"
+            assert client.post(f"/connect/{link.id}/cancel").status_code == 204
+            assert link.viewer_revoked is True and link.view_token is None
+            assert link.state == "saving"
+            assert link.id in relay._retired
+
+        # Runner reopens the window while the link is closed or viewer-revoked.
+        phase[0] = "reopen"
+        deadline = time.monotonic() + 3.0
+        while (w := windows.get(wid)) is not None and w.state != "waiting":
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+
+        # Advance clock past next_poll and tick: backend window must be cancelled automatically.
+        now[0] += 2.0
+        relay.tick()
+
+        assert link.state == "cancelled"
+        assert link.window_id is None
+        assert link.view_token is None
+        assert link.id not in relay._retired
+        if case == "cancel_race":
+            body = client.get(f"/connect/{link.id}/state").json()
+            assert body["state"] == "cancelled"
+            assert "closing" not in body
+
+        deadline = time.monotonic() + 3.0
+        while (w := windows.get(wid)) is not None and w.state != "cancelled":
+            assert time.monotonic() < deadline
+            time.sleep(0.01)
+        assert w is not None and w.state == "cancelled"
+
+        # The single slot is free: a new link can start without hitting busy.
+        fresh = relay.create("bob", params={"second": True})
+        resp = client.post(f"/connect/{fresh.id}/start", json={"layout": "desktop"})
+        assert resp.status_code == 200
+        assert resp.json()["state"] in ("starting", "waiting")
+        relay._retire(fresh, force=True)
+
+
+def test_expire_clears_view_token_synchronously_for_waiting_link():
+    """Expiring a waiting link clears view_token immediately, even if link.lock is held by an in-flight poll."""
+    now = [1000.0]
+    backend = FakeBackend()
+    relay = Relay(backend, "https://example.com/connect", link_ttl=60, clock=lambda: now[0])
+    link = relay.create("alice")
+    relay.start(link, "desktop")
+    backend.states[link.window_id] = {"state": "waiting", "host": "accounts.example.com"}
+    relay.advance(link)
+    assert link.state == "waiting" and link.view_token is not None
+
+    # Hold link.lock to simulate an in-flight poll blocking _retire().
+    with link.lock:
+        now[0] += 61.0
+        assert relay.find(link.id, "203.0.113.1") == "expired"
+        assert link.closed is True
+        assert link.view_token is None

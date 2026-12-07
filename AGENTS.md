@@ -32,8 +32,15 @@ Documentation-only changes need `git diff --check` and link checks.
   Automation changes require synthetic browser evidence for acceptance, stale
   task rejection and bounded failure; human APIs remain independent of them.
 - The login service's live view is open only while a window is `waiting` and only with its view token; a link's
-  live view only while its window is `waiting`. A session crosses from the service to the server once
-  (`POST /logins/{id}/result`) and is never part of a state, a page or a log line.
+  live view only while its window is `waiting`. A runner may reopen a `saving` window (`Window.reopen`) up to
+  `MAX_REOPENS` (8) times and up to the service's window limit (`minutes * 60`) in total granted seconds (charged in
+  full when granted): it becomes an ordinary `waiting` window again with `reopened: true` and its new deadline, so
+  closing, replacing, cancelling, restarting or expiring it behaves just like any `waiting` window and discards the
+  runner's work in progress. The relay keeps the window's view token for the life of the window so a reopened window
+  can be bridged without the service issuing the token twice; bridging still requires `waiting` and the token, and
+  the token is cleared on close, replace, expiry and completion and never put in public state, a page, a log line or
+  a `repr`. A session crosses from the service to the server once (`POST /logins/{id}/result`) and is never part of a
+  state, a page or a log line.
 - `static/paste.js` is noVNC-version-sensitive (it imports `app/ui.js` and the keysym tables): test it against the
   noVNC release the README names.
 - The public API is what `README.md` documents. Within 0.x, a minor version may change it; say how in the release

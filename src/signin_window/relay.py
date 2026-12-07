@@ -145,11 +145,12 @@ class Link:
     layout: str = ""
     _purged: bool = field(default=False, repr=False)
     _drain_fences: int = field(default=0, repr=False)
+    reopened: bool = False
 
     def show(self, **fields: object) -> None:
         """Public fields of the link's state, for its page (never a secret: the page is the id's holder's)."""
         for name, value in fields.items():
-            if FIELD.match(name) and name not in ("state", "host", "layout", "can_restart", "closing"):
+            if FIELD.match(name) and name not in ("state", "host", "layout", "can_restart", "closing", "reopened"):
                 self.shown[name] = str(value)[:100]
 
     def public(self) -> dict[str, Any]:
@@ -158,6 +159,8 @@ class Link:
             data["layout"] = self.layout
         if self.closing:
             data["closing"] = True
+        if self.reopened and data["state"] == "waiting":
+            data["reopened"] = True
         return data
 
     @property
@@ -495,6 +498,7 @@ class Relay:
             link.closed = True
             link._purged = True
             link.view_token = None
+            link.reopened = False
             self._links.pop(link.id, None)
             self._retired.pop(link.id, None)
             self._refund_quota_locked(link.key, link.created)
@@ -886,6 +890,7 @@ class Relay:
                     link.closed = True
                     link._purged = True
                     link.view_token = None
+                    link.reopened = False
                     link.viewer_revoked = True
                     self._links.pop(link.id, None)
                     self._retired.pop(link.id, None)
@@ -912,8 +917,8 @@ class Relay:
         for link in [x for x in self._links.values() if now > x.expires]:
             self._links.pop(link.id, None)
             link.closed = True
+            link.view_token = None
             if link.state == "saving" and link.window_id is not None:
-                link.view_token = None
                 self._track_retired_locked(link)
             else:
                 threading.Thread(target=self._retire, args=(link,), daemon=True).start()
@@ -952,6 +957,7 @@ class Relay:
         # Revoke live viewer access immediately regardless of backend disposition.
         link.view_token = None
         link.viewer_revoked = True
+        link.reopened = False
         if not force and link.window_id is not None:
             if link.state == "saving":
                 link.closing = False
@@ -989,6 +995,7 @@ class Relay:
             elif live_state not in ("cancelled", "closed", "unknown", ""):
                 # Preserve saving, signed_in, and completed kept-session outcomes (e.g. connected) for normal hooks.
                 if live_state in ("saving", "signed_in"):
+                    link.reopened = False
                     link.state = "saving"
                 link.closing = False
                 with self._lock:
@@ -1000,6 +1007,7 @@ class Relay:
             except LoginUnavailable:
                 pass
         link.closing = False
+        link.reopened = False
         link.window_id = None
         link.layout = ""
         if link.state in CANCELLABLE or (force and link.state in ACTIVE):
@@ -1037,6 +1045,7 @@ class Relay:
                 link.state = "failed"
                 return
             returned_layout = window.get("layout")
+            link.reopened = False
             link.window_id, link.state, link.host = window["id"], "starting", ""
             link.layout = str(returned_layout) if returned_layout in ("phone", "desktop") else chosen
             link.viewer_revoked = False
@@ -1063,6 +1072,7 @@ class Relay:
                 link.next_poll = now + backoff
                 if link.poll_failures >= 5 and now > link.expires + 60:
                     link.window_id, link.view_token, link.layout = None, None, ""
+                    link.reopened = False
                     link.state = "failed"
                 return
             link.host = str(window.get("host") or "")[:100]
@@ -1070,13 +1080,16 @@ class Relay:
             if state in ACTIVE:
                 link.poll_failures = 0
                 link.next_poll = now + 1.0
+                link.reopened = state == "waiting" and bool(window.get("reopened"))
                 link.state = state
                 if window.get("layout") in ("phone", "desktop"):
                     link.layout = str(window["layout"])
-                if state == "saving":
-                    link.view_token = None
-                elif (
-                    not link.view_token
+                if state in CANCELLABLE and (link.closed or link.viewer_revoked):
+                    self._close(link)
+                    return
+                if (
+                    state != "saving"
+                    and not link.view_token
                     and not self._is_fenced(link)
                     and not link.viewer_revoked
                     and window.get("view_token")
@@ -1101,6 +1114,7 @@ class Relay:
                 link.poll_failures = 0
                 link.window_id, link.view_token, link.layout = None, None, ""
                 outcome = self._run_hook(self._on_ended or self._kept, link, window)
+            link.reopened = False
             link.state = outcome
             log.info("%s: sign-in %s", link.key, outcome)
         finally:
