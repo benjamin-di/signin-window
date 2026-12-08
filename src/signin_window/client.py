@@ -269,7 +269,7 @@ class LoginClient:
         try:
             async with connect(
                 url, additional_headers={"Authorization": self._authorization()}, subprotocols=["binary"],
-                max_size=None,
+                max_size=None, compression=None,
             ) as upstream:  # fmt: skip
 
                 async def to_window() -> None:

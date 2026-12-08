@@ -76,5 +76,15 @@ def test_only_optional_identity_modules_import_identity_protocol_client():
 
 
 def test_the_vnc_server_listens_on_loopback_only_without_a_password_prompt():
+    from signin_window.service import _xvnc_args
+
     service = (SRC / "service.py").read_text()
     assert '"-localhost"' in service and '"-nolisten", "tcp"' in service
+    xvnc = _xvnc_args("Xvnc", ":90", 1280, 900, 5990)
+    assert "-localhost" in xvnc and "-UseIPv6=0" in xvnc
+    assert "-nolisten" in xvnc and xvnc[xvnc.index("-nolisten") + 1] == "tcp"
+    assert "-SecurityTypes" in xvnc and xvnc[xvnc.index("-SecurityTypes") + 1] == "None"
+    assert "-AlwaysShared" in xvnc and "-AcceptSetDesktopSize=0" in xvnc
+    for flag in ("-AcceptCutText=0", "-SendCutText=0", "-SendPrimary=0", "-SetPrimary=0", "-AllowOverride="):
+        assert flag in xvnc
+    assert "-desktop" in xvnc and xvnc[xvnc.index("-desktop") + 1] == "Sign in"

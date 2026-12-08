@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.20.0] - 2026-12-08
+
+### Changed
+
+- Disable redundant WebSocket `permessage-deflate` (`compression=None`) in `LoginClient.bridge()`.
+- Replace per-frame `_allowed()` calls in `Relay.vnc()` `GuardedSocket` with an O(1) lock-free link-state check and a hard-bounded 250 ms monotonic lease refreshed by `watch()` (gating frames if `watch()` stalls in a slow authorization check, short-circuiting disconnect frames, re-checking viewable state after handshake authorization, and shielding teardown with `anyio.CancelScope(shield=True)`).
+
+### Added
+
+- Add opt-in `xvnc: str | None = None` backend to `Windows` (rejecting empty values, `display=`, or explicit `xvfb=`/`x11vnc=`) so deployments with TigerVNC `Xvnc` can negotiate RFB `ContinuousUpdates` and `Fence` over high-latency links. `Xvnc` is launched loopback IPv4-only (`-localhost -UseIPv6=0 -nolisten tcp`) with `-SecurityTypes None`, `-AlwaysShared`, `-AcceptSetDesktopSize=0`, RFB clipboard/primary selection disabled (`-AcceptCutText=0 -SendCutText=0 -SendPrimary=0 -SetPrimary=0 -AllowOverride=`), and a neutral `-desktop "Sign in"` title.
+
+### Upgrade
+
+- Action required: None. Existing callers continue using `Xvfb` + `x11vnc` by default; pass `xvnc="Xvnc"` to `Windows(...)` to opt in.
+- Rollback: compatible with `v0.19.0` once no caller passes `xvnc=`.
+
 ## [0.19.0] - 2026-12-07
 
 ### Added

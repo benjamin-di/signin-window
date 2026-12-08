@@ -137,13 +137,16 @@ async def main(windows_box: list) -> int:
                 remote.pop("page", None)
                 await browser.close()
 
-        windows = Windows(
-            stand_in,
-            slots=1,
-            minutes=5,
-            xvfb=logged(os.environ.get("XVFB") or "Xvfb"),
-            x11vnc=logged(os.environ.get("X11VNC") or "x11vnc"),
+        xvnc = os.environ.get("XVNC")
+        backend_kwargs = (
+            {"xvnc": logged(xvnc)}
+            if xvnc
+            else {
+                "xvfb": logged(os.environ.get("XVFB") or "Xvfb"),
+                "x11vnc": logged(os.environ.get("X11VNC") or "x11vnc"),
+            }
         )
+        windows = Windows(stand_in, slots=1, minutes=5, **backend_kwargs)
         windows_box.append(windows)
         novnc = Path(os.environ.get("NOVNC_DIR") or "/opt/novnc")
         if not (novnc / "vnc.html").is_file():

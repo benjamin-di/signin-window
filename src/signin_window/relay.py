@@ -1256,12 +1256,38 @@ class Relay:
             ):
                 await ws.close(code=4404)
                 return
+
+            def link_viewable() -> bool:
+                return (
+                    not link.closed
+                    and link._drain_fences == 0
+                    and not link.closing
+                    and link.state == "waiting"
+                    and link.view_token is not None
+                )
+
+            lease_seconds = 0.25
             if not await self._allowed(ws, link, "vnc"):
                 await ws.close(code=4404)
                 return
+            window_id, view_token = link.window_id, link.view_token
+            if not link_viewable() or not window_id or not view_token:
+                await ws.close(code=4404)
+                return
+            authorized = True
+            valid_until = time.monotonic() + lease_seconds
+            lease_updated = asyncio.Event()
             await ws.accept(subprotocol="binary" if "binary" in ws.scope.get("subprotocols", []) else None)
 
-            relay = self
+            async def ensure_authorized() -> None:
+                while True:
+                    if not authorized or not link_viewable():
+                        raise WebSocketDisconnect(4404)
+                    if self._authorize is None or time.monotonic() <= valid_until:
+                        return
+                    # Lease expired while watch() is awaiting a slow _allowed() check:
+                    # wait for that check rather than forwarding stale frames.
+                    await lease_updated.wait()
 
             class GuardedSocket:
                 def __getattr__(self, name):
@@ -1269,30 +1295,42 @@ class Relay:
 
                 async def receive(self):
                     message = await ws.receive()
-                    if not await relay._allowed(ws, link, "vnc"):
-                        raise WebSocketDisconnect(4404)
+                    if message.get("type") == "websocket.disconnect":
+                        return message
+                    await ensure_authorized()
                     return message
 
                 async def send_bytes(self, data):
-                    if not await relay._allowed(ws, link, "vnc"):
-                        raise WebSocketDisconnect(4404)
+                    await ensure_authorized()
                     await ws.send_bytes(data)
 
             async def watch():
-                while (
-                    not self._is_fenced(link)
-                    and not link.closing
-                    and link.state == "waiting"
-                    and link.view_token is not None
-                    and await self._allowed(ws, link, "vnc")
-                ):
-                    await asyncio.sleep(0.25)
+                nonlocal authorized, valid_until
+                try:
+                    while True:
+                        delay = max(0.0, valid_until - time.monotonic())
+                        if delay:
+                            await asyncio.sleep(delay)
+                        if not link_viewable():
+                            authorized = False
+                            lease_updated.set()
+                            return
+                        if self._authorize is not None and not await self._allowed(ws, link, "vnc"):
+                            authorized = False
+                            lease_updated.set()
+                            return
+                        valid_until = time.monotonic() + lease_seconds
+                        lease_updated.set()
+                        lease_updated.clear()
+                except BaseException:
+                    authorized = False
+                    lease_updated.set()
+                    raise
 
             tasks = []
             try:
-                socket = ws if self._authorize is None else GuardedSocket()
                 tasks = [
-                    asyncio.create_task(self.backend.bridge(link.window_id, link.view_token, socket)),
+                    asyncio.create_task(self.backend.bridge(window_id, view_token, GuardedSocket())),
                     asyncio.create_task(watch()),
                 ]
                 done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
@@ -1303,10 +1341,11 @@ class Relay:
             finally:
                 for task in tasks:
                     task.cancel()
-                if tasks:
-                    await asyncio.gather(*tasks, return_exceptions=True)
-                with contextlib.suppress(Exception):
-                    await ws.close()
+                with anyio.CancelScope(shield=True):
+                    if tasks:
+                        await asyncio.gather(*tasks, return_exceptions=True)
+                    with contextlib.suppress(Exception):
+                        await ws.close()
 
         return [
             Route(prefix + "/{id}", page, methods=["GET"]),

@@ -452,6 +452,69 @@ def test_a_display_that_exits_at_once_is_an_error(tmp_path, monkeypatch):
     windows.stop_display(window)
 
 
+def fake_xvnc(tmp_path):
+    """Stand-in for Xvnc: records argv, creates the X11 socket, binds -rfbport, then waits."""
+    argv_log = tmp_path / "xvnc.argv"
+    xvnc = tmp_path / "Xvnc"
+    xvnc.write_text(
+        f"#!{sys.executable}\nimport json, pathlib, socket, sys, time\n"
+        f"pathlib.Path({str(argv_log)!r}).write_text(json.dumps(sys.argv[1:]))\n"
+        f"x_dir = pathlib.Path({str(tmp_path / '.X11-unix')!r}); x_dir.mkdir(parents=True, exist_ok=True)\n"
+        "display_num = sys.argv[1].lstrip(':')\n"
+        "(x_dir / f'X{display_num}').touch()\n"
+        "port = int(sys.argv[sys.argv.index('-rfbport') + 1])\n"
+        "s = socket.socket(); s.bind(('127.0.0.1', port)); s.listen(); time.sleep(30)\n"
+    )
+    xvnc.chmod(0o755)
+    return str(xvnc), argv_log
+
+
+def test_xvnc_starts_single_process_with_hardened_flags_and_stops(tmp_path, monkeypatch):
+    import json
+
+    xvnc, argv_log = fake_xvnc(tmp_path)
+    monkeypatch.setattr(Windows, "x_tmp", tmp_path)
+    port = free_port()
+    windows = Windows(waiting_until({}), xvnc=xvnc, vnc_base=port)
+    assert windows.xvnc == xvnc and windows.xvfb is None and windows.x11vnc is None
+    window = service.Window("w" * 24, "desktop", 0, 0.0, 10.0)
+    windows.start_display(window)
+    procs = list(window.procs)
+    assert len(procs) == 1 and procs[0].poll() is None
+    assert window.display == ":90" and (tmp_path / ".X11-unix" / "X90").exists()
+    argv = json.loads(argv_log.read_text())
+    assert argv[0] == ":90"
+    assert "-geometry" in argv and argv[argv.index("-geometry") + 1] == f"{window.size[0]}x{window.size[1]}"
+    assert "-rfbport" in argv and argv[argv.index("-rfbport") + 1] == str(window.vnc_port)
+    assert "-localhost" in argv and "-UseIPv6=0" in argv and "-AlwaysShared" in argv
+    assert "-AcceptSetDesktopSize=0" in argv and "-AcceptCutText=0" in argv and "-SendCutText=0" in argv
+    windows.stop_display(window)
+    assert window.procs == [] and procs[0].poll() is not None
+
+
+def test_xvnc_validation_rejects_empty_or_conflicting_options():
+    for bad in ("", "   "):
+        with pytest.raises(ValueError, match="xvnc"):
+            Windows(waiting_until({}), xvnc=bad)
+    with pytest.raises(ValueError, match="existing display"):
+        Windows(waiting_until({}), xvnc="Xvnc", display=":99")
+    with pytest.raises(ValueError, match="xvfb or x11vnc"):
+        Windows(waiting_until({}), xvnc="Xvnc", x11vnc="x11vnc")
+    with pytest.raises(ValueError, match="xvfb or x11vnc"):
+        Windows(waiting_until({}), xvnc="Xvnc", xvfb="Xvfb")
+    default_windows = Windows(waiting_until({}))
+    assert default_windows.xvfb == "Xvfb" and default_windows.x11vnc == "x11vnc" and default_windows.xvnc is None
+
+
+def test_xvnc_that_exits_at_once_is_an_error(tmp_path, monkeypatch):
+    monkeypatch.setattr(Windows, "x_tmp", tmp_path)
+    windows = Windows(waiting_until({}), xvnc="/bin/false")
+    window = service.Window("w" * 24, "desktop", 0, 0.0, 10.0)
+    with pytest.raises(RuntimeError, match="Xvnc did not start"):
+        windows.start_display(window)
+    windows.stop_display(window)
+
+
 def test_a_window_saving_a_kept_session_closes_its_view_and_finishes_through_a_cancel(tmp_path):
     release, saved = {}, threading.Event()
 

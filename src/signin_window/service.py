@@ -227,6 +227,9 @@ class Window:
 Runner = Callable[[Window], Awaitable[dict[str, Any] | None]] | Callable[[Window], dict[str, Any] | None]
 
 
+_UNSET: Any = object()
+
+
 class Windows:
     """The service's windows: slots, displays, time limits, and the one-time hand-over of a session.
 
@@ -241,8 +244,9 @@ class Windows:
         *,
         slots: int = 1,
         minutes: int = 15,
-        xvfb: str = "Xvfb",
-        x11vnc: str = "x11vnc",
+        xvfb: str = _UNSET,
+        x11vnc: str = _UNSET,
+        xvnc: str | None = None,
         lock: threading.Lock | None = None,
         lock_wait: float = 90,
         display_base: int = 90,
@@ -256,11 +260,20 @@ class Windows:
             raise ValueError("slots must be 1 to 9")
         if display is not None and (slots != 1 or not re.fullmatch(r":\d+", display)):
             raise ValueError("an existing local display requires one slot and a :number address")
+        if xvnc is not None:
+            if not isinstance(xvnc, str) or not xvnc.strip():
+                raise ValueError("xvnc must be a non-empty binary name or path")
+            if display is not None:
+                raise ValueError("xvnc creates its own display and cannot attach to an existing display")
+            if xvfb is not _UNSET or x11vnc is not _UNSET:
+                raise ValueError("xvnc cannot be combined with explicit xvfb or x11vnc")
         if save_seconds <= 0:
             raise ValueError("save_seconds must be positive")
         self.display, self.save_seconds = display, save_seconds
         self.runner, self.slots, self.limit = runner, slots, minutes * 60
-        self.xvfb, self.x11vnc = xvfb, x11vnc
+        self.xvfb: str | None = None if xvnc is not None else ("Xvfb" if xvfb is _UNSET else xvfb)
+        self.x11vnc: str | None = None if xvnc is not None else ("x11vnc" if x11vnc is _UNSET else x11vnc)
+        self.xvnc: str | None = xvnc
         self.lock, self.lock_wait = lock, lock_wait
         self.display_base, self.vnc_base = display_base, vnc_base
         self._clock = clock
@@ -652,11 +665,30 @@ class Windows:
             )
             window.vnc_number = self._free_port({w.vnc_number for w in others})
         width, height = window.size
+        if self.xvnc is not None:
+            self._start_xvnc(window, width, height)
+            return
         if self.display is None:
             self._start_xvfb(window, width, height)
         self._start_vnc(window)
 
+    def _start_xvnc(self, window: Window, width: int, height: int) -> None:
+        assert self.xvnc is not None
+        window.procs.append(
+            subprocess.Popen(
+                _xvnc_args(self.xvnc, window.display, width, height, window.vnc_port),
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        )
+        self._wait(
+            lambda: (self.x_tmp / ".X11-unix" / f"X{window.display_number}").exists() and _listening(window.vnc_port),
+            window,
+            "Xvnc",
+        )
+
     def _start_xvfb(self, window: Window, width: int, height: int) -> None:
+        assert self.xvfb is not None
         window.procs.append(
             subprocess.Popen(
                 [self.xvfb, window.display, "-screen", "0", f"{width}x{height}x24", "-nolisten", "tcp"],
@@ -667,6 +699,7 @@ class Windows:
         self._wait(lambda: (self.x_tmp / ".X11-unix" / f"X{window.display_number}").exists(), window, "Xvfb")
 
     def _start_vnc(self, window: Window) -> None:
+        assert self.x11vnc is not None
         # Loopback only: the service's WebSocket bridge, behind the view token, is the one way in.
         window.procs.append(
             subprocess.Popen(
@@ -711,6 +744,35 @@ class Windows:
                 with contextlib.suppress(subprocess.TimeoutExpired):
                     proc.wait(timeout=2)
         window.procs.clear()
+
+
+def _xvnc_args(xvnc: str, display: str, width: int, height: int, vnc_port: int) -> list[str]:
+    """Loopback IPv4-only Xvnc argv with no TCP X11, no RFB clipboard or client resize, and a neutral desktop name."""
+    return [
+        xvnc,
+        display,
+        "-geometry",
+        f"{width}x{height}",
+        "-depth",
+        "24",
+        "-rfbport",
+        str(vnc_port),
+        "-localhost",
+        "-UseIPv6=0",
+        "-nolisten",
+        "tcp",
+        "-SecurityTypes",
+        "None",
+        "-AlwaysShared",
+        "-AcceptSetDesktopSize=0",
+        "-AcceptCutText=0",
+        "-SendCutText=0",
+        "-SendPrimary=0",
+        "-SetPrimary=0",
+        "-AllowOverride=",
+        "-desktop",
+        "Sign in",
+    ]
 
 
 def _bindable(port: int) -> bool:

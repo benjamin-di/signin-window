@@ -327,7 +327,7 @@ cleanup. The optional [LinkedIn prototype](examples/linkedin/README.md) uses
 this boundary with upstream's existing display, profile lease and cookie format.
 
 `Windows` options: `slots` (windows at a time, each with its own display), `minutes` (time limit), `xvfb` and
-`x11vnc` (binaries), `lock` and `lock_wait`, `display_base` and `vnc_base` (window *n* uses display
+`x11vnc` (binaries) or opt-in `xvnc` (replaces both with a single loopback-only `Xvnc` server), `lock` and `lock_wait`, `display_base` and `vnc_base` (window *n* uses display
 `display_base + n` and VNC port `vnc_base + n` on loopback). `build_app` options: `start_params(body)` turns a start
 request into the window's `params` (raise `ValueError` to refuse it; a `"key"` param makes a newer window for the
 same key cancel the older), `title` for the plain view page, and `routes` of your own behind the bearer.

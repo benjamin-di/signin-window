@@ -137,3 +137,151 @@ def test_policy_failure_never_downgrades_to_capability_access(hosted, caplog):
 def test_return_navigation_is_local(url):
     with pytest.raises(ValueError):
         PageText(return_url=url)
+
+
+def test_vnc_frames_within_lease_do_not_call_authorize_per_frame():
+    calls = 0
+
+    class EchoBackend(Backend):
+        async def bridge(self, window_id, token, ws):
+            try:
+                for _ in range(15):
+                    msg = await ws.receive()
+                    if msg["type"] == "websocket.disconnect":
+                        return
+                    await ws.send_bytes(msg["bytes"])
+            finally:
+                self.released.set()
+
+    async def authorize(request, link, operation):
+        nonlocal calls
+        if operation == "vnc":
+            calls += 1
+        return request.headers.get("x-test-actor") == link.context.owner
+
+    backend = EchoBackend()
+    relay = Relay(backend, "https://example.com/connect", authorize=authorize)
+    link = relay.create("account", context=AttemptContext("owner-a", "agent-a", "target-a"))
+    relay.start(link, "desktop")
+    link.state = "waiting"
+    headers = {"x-test-actor": "owner-a", "origin": "https://example.com"}
+    with TestClient(relay.app(), base_url="https://example.com") as client:
+        with client.websocket_connect("/" + link.id + "/vnc", headers=headers) as ws:
+            for i in range(15):
+                ws.send_bytes(f"frame-{i}".encode())
+                assert ws.receive_bytes() == f"frame-{i}".encode()
+    assert backend.released.wait(2)
+    # 30 frame operations (15 receive + 15 send_bytes) must stay bounded by handshake + periodic watch, never 30+.
+    assert 1 <= calls <= 4
+
+
+@pytest.mark.parametrize("allow_after_stall", [False, True])
+def test_vnc_gates_frames_past_lease_while_slow_authorize_runs(allow_after_stall):
+    import asyncio
+    import time
+
+    gate_started = threading.Event()
+    send_started = threading.Event()
+    release_auth = threading.Event()
+    forwarded: list[bytes] = []
+    sent_after_stall: list[bytes] = []
+    call_count = 0
+
+    class GateBackend(Backend):
+        async def bridge(self, window_id, token, ws):
+            try:
+                await ws.send_bytes(b"initial")
+
+                async def downstream():
+                    while not gate_started.is_set():
+                        await asyncio.sleep(0.005)
+                    send_started.set()
+                    await ws.send_bytes(b"server-gated")
+                    sent_after_stall.append(b"server-gated")
+
+                async def upstream():
+                    while True:
+                        msg = await ws.receive()
+                        if msg["type"] == "websocket.disconnect":
+                            return
+                        forwarded.append(msg["bytes"])
+                        await ws.send_bytes(b"echo:" + msg["bytes"])
+
+                tasks = [asyncio.create_task(downstream()), asyncio.create_task(upstream())]
+                try:
+                    done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+                    for task in done:
+                        task.result()
+                finally:
+                    for task in tasks:
+                        task.cancel()
+                    await asyncio.gather(*tasks, return_exceptions=True)
+            finally:
+                self.released.set()
+
+    async def authorize(request, link, operation):
+        nonlocal call_count
+        if operation != "vnc":
+            return True
+        call_count += 1
+        if call_count == 2:
+            gate_started.set()
+            while not release_auth.is_set():
+                await asyncio.sleep(0.01)
+            return allow_after_stall
+        return allow_after_stall if call_count > 2 else True
+
+    backend = GateBackend()
+    relay = Relay(backend, "https://example.com/connect", authorize=authorize)
+    link = relay.create("account", context=AttemptContext("owner-a", "agent-a", "target-a"))
+    relay.start(link, "desktop")
+    link.state = "waiting"
+    headers = {"x-test-actor": "owner-a", "origin": "https://example.com"}
+    with TestClient(relay.app(), base_url="https://example.com") as client:
+        with client.websocket_connect("/" + link.id + "/vnc", headers=headers) as ws:
+            assert ws.receive_bytes() == b"initial"
+            assert gate_started.wait(2), "watch() did not enter slow authorize after 250ms lease"
+            assert send_started.wait(2), "downstream did not attempt send_bytes during expired lease"
+            # Send a client frame while lease is expired and watch() is blocked in slow authorize.
+            ws.send_bytes(b"gated-frame")
+            # Give the event loop a moment to park both receive() and send_bytes() on lease_updated.wait().
+            time.sleep(0.05)
+            assert forwarded == [] and sent_after_stall == []
+            release_auth.set()
+            if allow_after_stall:
+                received = {ws.receive_bytes(), ws.receive_bytes()}
+                assert received == {b"server-gated", b"echo:gated-frame"}
+            else:
+                with pytest.raises(WebSocketDisconnect):
+                    ws.receive_bytes()
+    assert backend.released.wait(2)
+    assert forwarded == ([b"gated-frame"] if allow_after_stall else [])
+    assert sent_after_stall == ([b"server-gated"] if allow_after_stall else [])
+
+
+def test_unauthenticated_vnc_guard_stops_frames_when_link_leaves_waiting():
+    forwarded: list[bytes] = []
+
+    class EchoBackend(Backend):
+        async def bridge(self, window_id, token, ws):
+            try:
+                await ws.send_bytes(b"ready")
+                msg = await ws.receive()
+                forwarded.append(msg["bytes"])
+            finally:
+                self.released.set()
+
+    backend = EchoBackend()
+    relay = Relay(backend, "https://example.com/connect")
+    link = relay.create("account")
+    relay.start(link, "desktop")
+    link.state = "waiting"
+    with TestClient(relay.app(), base_url="https://example.com") as client:
+        with client.websocket_connect("/" + link.id + "/vnc") as ws:
+            assert ws.receive_bytes() == b"ready"
+            link.state = "saving"
+            ws.send_bytes(b"late-input")
+            with pytest.raises(WebSocketDisconnect):
+                ws.receive_bytes()
+    assert backend.released.wait(2)
+    assert forwarded == []

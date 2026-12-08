@@ -172,6 +172,26 @@ def test_the_bridge_relays_a_persons_viewer_to_the_window(service):
         assert ws.receive_bytes() == b"hello"
 
 
+def test_the_bridge_disables_websocket_permessage_deflate(monkeypatch):
+    import asyncio
+    from contextlib import asynccontextmanager
+
+    import websockets.asyncio.client as ws_client
+
+    seen_kwargs: list[dict] = []
+
+    @asynccontextmanager
+    async def fake_connect(_url, **kwargs):
+        seen_kwargs.append(kwargs)
+        raise OSError("stop")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(ws_client, "connect", fake_connect)
+    client = LoginClient("http://127.0.0.1:8080", TOKEN)
+    asyncio.run(client.bridge("a" * 24, "b" * 32, object()))
+    assert seen_kwargs and seen_kwargs[0]["compression"] is None
+
+
 def test_request_calls_a_consumers_own_route_with_the_bearer(tmp_path):
     from starlette.responses import JSONResponse
     from starlette.routing import Route
