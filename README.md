@@ -767,6 +767,19 @@ application; groups alone do not confer ownership. Neither browser input nor a
 forwarded header establishes a connection owner. Supply that policy through
 `Relay(authorize=...)`, protecting every route and the live viewer.
 
+For an anonymous HTML GET, return `auth.entry(request)` to start ordinary
+authorization. A valid provider session can return immediately. After local
+logout a browser-session marker keeps automatic entry on a signed-out page
+until the user chooses Sign in again. Use a distinct cookie name per app.
+Reserve the plain login link for deliberate sign-in. Keep permission errors,
+API requests and form submissions out of this flow.
+
+To resume a particular page, supply a narrow predicate such as
+`BrowserAuth(..., return_path=lambda path: path in {"/coverage", "/?tab=library"})`
+and pass the matching public path to `auth.entry(request, next=...)`.
+Use only read-only destinations and exclude private query data. Unapproved
+paths fall back to home. The application still checks access on arrival.
+
 An optional `BrowserAuth(..., on_group_refused=callback)` receives only the
 verified issuer, subject, groups and configured custom claims when an unexpired
 identity lacks the required group. It runs before that login is refused, allowing

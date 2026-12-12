@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.21.0] - 2026-12-12
+
+### Added
+
+- BrowserAuth.entry starts ordinary sign-in for anonymous HTML navigation, remembers explicit local logout and supports application-approved return pages.
+- Provide distinct recovery for declined sign-in, required interaction and temporary provider errors.
+
+### Upgrade
+
+- Action required: None. Applications can adopt entry on anonymous HTML pages and register read-only destinations with return_path.
+- Rollback: compatible with 0.20.0. Revert application calls to entry and return_path before restoring 0.20.0. The earlier version ignores the signed-out marker.
+
 ## [0.20.0] - 2026-12-08
 
 ### Changed

@@ -1159,3 +1159,57 @@ def test_backchannel_logout_jwks_cooldown_alg_rejection_and_body_bounds(system):
         == 200
     )
     assert client.get("/connections/status").status_code == 401
+
+
+def test_automatic_entry_respects_explicit_logout_until_manual_restart(system):
+    auth, provider, client = system
+    automatic = "/connections/login?automatic=1"
+    assert sign_in(provider, client).status_code == 303
+    assert client.get(automatic).headers["location"] == auth.home
+    assert client.post("/connections/logout", headers={"origin": auth.origin}).status_code == 200
+    for _ in range(2):
+        stopped = client.get(automatic)
+        assert stopped.status_code == 200 and 'href="/connections/login"' in stopped.text
+        assert "location" not in stopped.headers
+    assert sign_in(provider, client).status_code == 303
+    assert client.get("/connections/status").status_code == 200
+    assert client.get(automatic).headers["location"] == auth.home
+
+
+def test_entry_returns_only_to_registered_page(tmp_path):
+    provider = Provider()
+    config = OIDCConfig(provider.issuer, "example-app", "https://app.example.com", tmp_path / "browser")
+    auth = BrowserAuth(config, home="/", transport=provider.transport(), return_path=lambda p: p == "/?tab=library")
+
+    async def library(request):
+        return auth.entry(request, next="/?tab=library")
+
+    app = auth.middleware(Starlette(routes=[*auth.routes(), Route("/library", library)]))
+    with TestClient(app, base_url=config.public_url, follow_redirects=False) as client:
+        entry = client.get("/library")
+        assert entry.status_code == 303 and entry.headers["cache-control"] == "no-store"
+        login = client.get(entry.headers["location"])
+        assert "prompt=" not in login.headers["location"]
+        assert client.get(path(provider.authorize(login.headers["location"]))).headers["location"] == "/?tab=library"
+        assert sign_in(provider, client, "?next=/other").headers["location"] == "/"
+
+
+def test_recovery_never_automatically_restarts_login(system):
+    _, _, client = system
+    for reason, expected in [("access_denied", 403), ("temporarily_unavailable", 503), ("login_required", 401)]:
+        start = client.get("/connections/login?automatic=1")
+        state = parse_qs(urlsplit(start.headers["location"]).query)["state"][0]
+        failed = client.get("/connections/callback", params={"error": reason, "state": state})
+        assert failed.status_code == expected and "location" not in failed.headers
+        assert 'href="/connections/login"' in failed.text
+
+
+@pytest.mark.parametrize("target", ["//example.com", "/a/../b", "/%2f", "/connections/login", "/a#b", "/a\\b"])
+def test_return_policy_cannot_expand_beyond_local_pages(tmp_path, target):
+    provider = Provider()
+    config = OIDCConfig(provider.issuer, "example-app", "https://app.example.com", tmp_path / "browser")
+    auth = BrowserAuth(config, home="/", transport=provider.transport(), return_path=lambda _: True)
+    with TestClient(
+        auth.middleware(Starlette(routes=auth.routes())), base_url=config.public_url, follow_redirects=False
+    ) as client:
+        assert sign_in(provider, client, "?" + urlencode({"next": target})).headers["location"] == "/"

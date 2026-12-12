@@ -20,6 +20,7 @@ import sqlite3
 import stat
 import time
 import unicodedata
+from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -510,6 +511,7 @@ class BrowserAuth:
         identity: PageIdentity | None = None,
         suite: SuiteDirectory | None = None,
         home: str = "/connections/",
+        return_path: Callable[[str], bool] | None = None,
     ):
         if (
             not isinstance(home, str)
@@ -530,6 +532,8 @@ class BrowserAuth:
             config.cookie_name.removeprefix("__Host-") + "-test" if config.allow_loopback_http else config.cookie_name
         )
         self.prefix = urlsplit(config.public_url).path.rstrip("/")
+        self._signed_out = self.cookie + "-signed-out"
+        self._return_path = return_path
         self._local_home = home
         self.home = self.prefix + home
         self.origin = "{0.scheme}://{0.netloc}".format(urlsplit(config.public_url))
@@ -682,10 +686,55 @@ class BrowserAuth:
     def _destination(self, value):
         if value == self.home or re.fullmatch(re.escape(self.prefix + "/connect/") + r"[A-Za-z0-9_-]{32,64}", value):
             return value
+        if (
+            self._return_path is not None
+            and len(value) <= 1024
+            and value.startswith(self.prefix + "/")
+            and re.fullmatch(r"/[A-Za-z0-9_./~-]*(?:[?][A-Za-z0-9_=&~-]+)?", value)
+            and "//" not in value
+            and not {".", ".."}.intersection(value.partition("?")[0].split("/"))
+            and not value.partition("?")[0].startswith(self.prefix + "/connections/")
+            and self._return_path(value)
+        ):
+            return value
         return self.home
+
+    def _login_link(self, destination: str, *, automatic: bool = False) -> str:
+        params = ["automatic=1"] if automatic else []
+        if destination != self.home:
+            params.append("next=" + quote(destination, safe="/"))
+        return self.prefix + "/connections/login" + ("?" + "&".join(params) if params else "")
+
+    def _logout_page(self, destination: str) -> HTMLResponse:
+        link = self._login_link(destination)
+        return HTMLResponse(
+            page(
+                "You are signed out of this app",
+                "<p>Signing out does not disconnect your saved accounts or sign you out of other apps.</p>"
+                f'<p><a class="button" href="{html.escape(link, quote=True)}">Sign in again</a></p>',
+                identity=self.page_identity,
+                login_url=link,
+            ),
+            headers=PAGE_HEADERS,
+        )
+
+    def entry(self, request: Request, *, next: str | None = None) -> Response:
+        """Start ordinary authorization for an anonymous HTML page, unless the user signed out."""
+        if request.method != "GET":
+            return self.refused(request)
+        destination = self._destination(next or self.home)
+        if self._signed_out in request.cookies:
+            return self._logout_page(destination)
+        return RedirectResponse(self._login_link(destination, automatic=True), status_code=303, headers=PAGE_HEADERS)
 
     async def login(self, request: Request):
         destination = self._destination(request.query_params.get("next", self.home))
+        automatic = request.query_params.get("automatic") == "1"
+        if automatic:
+            if self._signed_out in request.cookies:
+                return self._logout_page(destination)
+            if self.identity(request) is not None:
+                return RedirectResponse(destination, status_code=303, headers=PAGE_HEADERS)
         # Starting a sign-in never ends the current one: an abandoned, cancelled, concurrent or refused attempt
         # leaves the verified session and any sibling in-flight login states usable.
         old = request.cookies.get(self.cookie, "")
@@ -743,6 +792,11 @@ class BrowserAuth:
             )
             request.scope["pending_browser_cookie_max_age"] = cookie_max_age
             request.scope["pending_browser_cookie"] = sid
+            if self._signed_out in request.cookies:
+                response.delete_cookie(
+                    self._signed_out, path="/", secure=not self.config.allow_loopback_http, httponly=True
+                )
+            _LOGGER.info("oidc_login_started mode=%s", "step_up" if step_up else "automatic" if automatic else "manual")
             return response
         except Exception:
             request.scope.pop("pending_browser_cookie", None)
@@ -763,7 +817,13 @@ class BrowserAuth:
         state = request.query_params.get("state", "")
         claimed = refused = False
         reason = "callback_error"
+        destination = self.home
+        status = 403
+        title = "We could not confirm your sign-in"
         try:
+            if self._signed_out in request.cookies:
+                reason = "signed_out"
+                raise ValueError("Signed out during authorization")
             if not isinstance(state, str) or not state:
                 reason = "missing_state"
                 raise ValueError("missing state")
@@ -784,6 +844,15 @@ class BrowserAuth:
             ):
                 reason = "expired"
                 raise ValueError("sign-in attempt expired")
+            if "error" in request.query_params:
+                reason, status, title = {
+                    "access_denied": ("declined", 403, "Sign-in cancelled or declined"),
+                    "login_required": ("login_required", 401, "Sign in to continue"),
+                    "consent_required": ("consent_required", 403, "Permission is required"),
+                    "temporarily_unavailable": ("unavailable", 503, "Sign-in is temporarily unavailable"),
+                    "server_error": ("unavailable", 503, "Sign-in is temporarily unavailable"),
+                }.get(request.query_params["error"], ("provider_error", 403, title))
+                raise ValueError("Authorization did not complete")
             reason = "token_exchange"
             saved_session = request.scope["session"]
             request.scope["session"] = dict(pending_data)
@@ -867,6 +936,7 @@ class BrowserAuth:
                 self.on_sign_in({k: v for k, v in request.session.items() if k != "_family"})
                 refused = False
             request.scope["rotate_browser_session"] = True
+            _LOGGER.info("oidc_callback_accepted")
             return RedirectResponse(destination, status_code=303)
         except Exception:
             _LOGGER.warning("oidc_callback_rejected reason=%s", reason)
@@ -879,15 +949,18 @@ class BrowserAuth:
                 request.session.clear()
                 self.store.revoke(old)
                 request.scope["rotate_browser_session"] = True
+            if reason in {"group_refused", "host_refused"}:
+                title = "This account does not have access"
+            retry = self._login_link(destination)
             return HTMLResponse(
                 page(
-                    "We could not confirm your sign-in",
-                    "<p>Sign in to Connections again. If this keeps happening, ask your administrator to check "
-                    "that this account has access.</p>"
-                    f'<p><a class="button" href="{html.escape(self.home, quote=True)}">Back to Connections</a></p>',
+                    title,
+                    f'<p><a class="button" href="{html.escape(retry, quote=True)}">Try signing in again</a></p>'
+                    f'<p><a href="{html.escape(self.home, quote=True)}">Back to Connections</a></p>',
                     identity=self.page_identity,
+                    login_url=retry,
                 ),
-                status_code=403,
+                status_code=status,
                 headers=PAGE_HEADERS,
             )
 
@@ -899,17 +972,11 @@ class BrowserAuth:
         request.session.clear()
         if old:
             request.scope["rotate_browser_session"] = True
-        # Not the home page: a host that sends signed-out visitors straight to sign-in would sign them back in.
-        return HTMLResponse(
-            page(
-                "You are signed out of Connections",
-                "<p>Signing out does not disconnect your saved accounts.</p>"
-                f'<p><a class="button" href="{html.escape(self.prefix)}/connections/login">'
-                "Sign in to Connections</a></p>",
-                identity=self.page_identity,
-            ),
-            headers=PAGE_HEADERS,
+        response = self._logout_page(self.home)
+        response.set_cookie(
+            self._signed_out, "1", path="/", secure=not self.config.allow_loopback_http, httponly=True, samesite="lax"
         )
+        return response
 
     async def backchannel_logout(self, request: Request):
         """OIDC Back-Channel Logout 1.0 receiver: verifies a signed ``logout_token`` and revokes the subject."""
