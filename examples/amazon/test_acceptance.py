@@ -122,7 +122,7 @@ def test_real_viewer_reload_sign_in_and_existing_mcp_tools(host):
         browser.close()
     result = rpc(origin, "tools/call", {"name": "check_session", "arguments": {}})
     assert not result.get("isError"), result
-    assert '"signed_in": true' in result["content"][0]["text"]
+    assert json.loads(result["content"][0]["text"])["signed_in"] is True
     assert "synthetic-accepted" in jar.read_text()
     windows = list(app.state.windows._windows.values())
     assert len(windows) == 1 and not windows[0].procs and not windows[0].profiles

@@ -742,10 +742,11 @@ wheels = [
 
 [[package]]
 name = "signin-window"
-version = "0.21.0"
+version = "1.0.0"
 source = { editable = "." }
 dependencies = [
     { name = "anyio" },
+    { name = "idna" },
     { name = "starlette" },
     { name = "websockets" },
 ]
@@ -797,6 +798,7 @@ requires-dist = [
     { name = "cryptography", marker = "extra == 'delegation'", specifier = ">=44" },
     { name = "httpx2", marker = "extra == 'delegation'", specifier = ">=2.13,<3" },
     { name = "httpx2", marker = "extra == 'oidc'", specifier = ">=2.13,<3" },
+    { name = "idna", specifier = ">=2.8" },
     { name = "joserfc", marker = "extra == 'oidc'", specifier = ">=1,<2" },
     { name = "patchright", marker = "extra == 'chromium'", specifier = ">=1.52,<2" },
     { name = "pydantic", marker = "extra == 'automation'", specifier = ">=2.11,<3" },

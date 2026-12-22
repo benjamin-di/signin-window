@@ -220,7 +220,7 @@ writers. No helper automatically acknowledges a hold or resets an attempt budget
 pip install signin-window
 ```
 
-Python 3.11 or later. The login service runs on Linux with `Xvfb`, `x11vnc`, noVNC 1.5 or later (its static files)
+Python 3.11 or later. The login service runs on Linux with `Xvfb`, `x11vnc`, noVNC 1.5 or later (its static files; CI checks 1.6.0 and 1.7.0)
 and a browser; [`examples/minimal/Dockerfile`](examples/minimal/Dockerfile) builds one. Use Debian trixie's Xvfb and
 x11vnc (CI runs the end-to-end check there): on Ubuntu 24.04's, the live view showed the window but no click or key
 reached it.
@@ -330,7 +330,14 @@ this boundary with upstream's existing display, profile lease and cookie format.
 `x11vnc` (binaries) or opt-in `xvnc` (replaces both with a single loopback-only `Xvnc` server), `lock` and `lock_wait`, `display_base` and `vnc_base` (window *n* uses display
 `display_base + n` and VNC port `vnc_base + n` on loopback). `build_app` options: `start_params(body)` turns a start
 request into the window's `params` (raise `ValueError` to refuse it; a `"key"` param makes a newer window for the
-same key cancel the older), `title` for the plain view page, and `routes` of your own behind the bearer.
+same key cancel the older and take over its slot), `title` for the plain view page, and `routes` of your own behind the bearer.
+
+Set `abandon_after=120` (seconds) when a relay with its `lifespan()` follows every window: a `starting` or
+`waiting` window that nobody has asked for or watched for that long ends `cancelled` with the error `abandoned`, so
+a server that crashed, or never got the reply that named its window, does not hold a slot until the time limit. A
+`saving` window is never abandoned. Choose a time longer than your relay hooks take. A relay that shuts down
+normally closes its open windows itself, at once. Without the lifespan, only the page's own requests follow a
+window: someone who signs in and closes the page loses the sign-in (the relay logs a warning).
 
 The service's API (`build_app`): `POST /logins`, `GET /logins/{id}`, `POST /logins/{id}/result` (the session, once),
 `DELETE /logins/{id}`, `WS /logins/{id}/vnc?t=` (the live view, with the window's view token), `GET /view/{id}?t=`
@@ -472,6 +479,8 @@ lifecycle methods on `Relay` instead of subclassing it or touching private state
   general browser. Lock the browser itself down too ("Locking the browser down"): no address bar, no Chromium pages,
   no local files.
 - A hand-over session leaves the login service once, to your server's hook, and is dropped if nobody takes it.
+  `LoginClient` names each hand-over with a random receipt: if the reply is lost, the relay asks
+  again with the same receipt and gets the same session, for up to 30 seconds. No other request does.
 - Passkeys do not work in a remote window (they need the person's own device nearby): people sign in with a
   password and a code, and Chromium never offers to keep the password (`POLICY`).
 

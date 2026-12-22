@@ -122,15 +122,19 @@ def test_signin_footer_survives_forms_waiting_polls_and_completion(browser_page)
     browser_page.get_by_role("button", name="Continue to the site's sign-in", exact=True).click()
     browser_page.locator("#view iframe").wait_for()
     browser_page.evaluate("window.loadedFrame = document.querySelector('#view iframe')")
-    browser_page.clock.run_for(1600)
+    # Replies arrive in real time: let the page's clock run too, and wait for each event itself.
+    browser_page.clock.resume()
+    for _ in range(200):
+        if reads.count("waiting") >= 2:
+            break
+        browser_page.wait_for_timeout(50)
     assert reads.count("waiting") >= 2
     assert browser_page.evaluate("window.loadedFrame === document.querySelector('#view iframe')")
     assert browser_page.locator("#account-input").input_value() == "unfinished draft"
     assert_same_footer(browser_page)
     assert not browser_page.frame_locator("#view iframe").locator("#page-identity").count()
     state[0] = "connected"
-    browser_page.clock.run_for(1600)
-    assert browser_page.get_by_role("heading", name="Connection saved", exact=True).is_visible()
+    browser_page.get_by_role("heading", name="Connection saved", exact=True).wait_for()
     assert_same_footer(browser_page)
 
 

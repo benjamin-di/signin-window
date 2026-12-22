@@ -10,8 +10,11 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import secrets
+import threading
 import urllib.error
 import urllib.request
+from http.client import HTTPException
 from pathlib import Path
 from typing import Any
 
@@ -22,6 +25,9 @@ VIEW_TOKEN = re.compile(r"[A-Za-z0-9_-]{16,64}\Z")
 # noVNC's files: up to five path segments, none starting with a dot (so never "..").
 STATIC = re.compile(r"(?:[A-Za-z0-9_-][A-Za-z0-9_.-]{0,80}/){0,4}[A-Za-z0-9_-][A-Za-z0-9_.-]{0,80}\Z")
 TIMEOUT = 15
+#: The service may wait for an older window's slot and then for a display and its VNC server before it answers.
+START_TIMEOUT = 45
+MAX_RECEIPTS = 100  # hand-overs whose reply was lost, remembered by a client
 MAX_BODY = 1024 * 1024
 MAX_STATIC = 4 * 1024 * 1024
 MAX_DOWNLOAD = 32 * 1024 * 1024
@@ -114,7 +120,7 @@ class LocalBackend:
             reader, writer = await asyncio.open_connection("127.0.0.1", window.vnc_port)
         except OSError:
             raise LoginUnavailable("local viewer unavailable") from None
-        await _pipe(ws, reader, writer, lambda: window.state == "waiting")
+        await _pipe(ws, reader, writer, lambda: self.windows.watching(window))
 
 
 class _NoRedirects(urllib.request.HTTPRedirectHandler):
@@ -133,6 +139,8 @@ class LoginClient:
         self.base = base_url.rstrip("/")
         self._token, self._token_file = token, Path(token_file) if token_file is not None else None
         self._opener = urllib.request.build_opener(_NoRedirects())
+        self._handover = threading.Lock()  # one result() at a time: a receipt must outlive the call that lost its reply
+        self._receipts: dict[str, str] = {}  # window id -> its receipt, after its reply was lost
 
     def _authorization(self) -> str:
         if self._token_file is not None:
@@ -165,15 +173,18 @@ class LoginClient:
             headers=headers,
         )
         try:
-            with self._opener.open(request, timeout=timeout) as response:
-                return response.status, response.read(limit + 1), response.headers.get("Content-Type", "")
-        except urllib.error.HTTPError as err:
-            return err.code, err.read(limit + 1), err.headers.get("Content-Type", "")
-        except (urllib.error.URLError, TimeoutError, OSError):
+            try:
+                with self._opener.open(request, timeout=timeout) as response:
+                    return response.status, response.read(limit + 1), response.headers.get("Content-Type", "")
+            except urllib.error.HTTPError as err:
+                return err.code, err.read(limit + 1), err.headers.get("Content-Type", "")
+        except (urllib.error.URLError, HTTPException, TimeoutError, OSError):  # HTTPException: the reply broke off
             raise LoginUnavailable("unreachable") from None
 
-    def _call(self, method: str, path: str, body: dict[str, Any] | None = None) -> tuple[int, Any]:
-        status, raw, _ = self._raw(method, path, body)
+    def _call(
+        self, method: str, path: str, body: dict[str, Any] | None = None, *, timeout: float = TIMEOUT
+    ) -> tuple[int, Any]:
+        status, raw, _ = self._raw(method, path, body, timeout=timeout)
         if len(raw) > MAX_BODY:
             raise LoginUnavailable("too large")
         try:
@@ -210,7 +221,7 @@ class LoginClient:
 
     def start(self, layout: str = "desktop", **params: Any) -> dict[str, Any]:
         """Open a window: {id, state, view_token, ...}. ``params`` go to the service's ``start_params``."""
-        status, body = self._call("POST", "/logins", {**params, "layout": layout})
+        status, body = self._call("POST", "/logins", {**params, "layout": layout}, timeout=START_TIMEOUT)
         if status == 503:
             raise LoginBusy("busy")
         if status != 201 or not isinstance(body, dict) or not body.get("id") or not body.get("view_token"):
@@ -227,13 +238,19 @@ class LoginClient:
         return body
 
     def result(self, window_id: str) -> dict[str, Any] | None:
-        """The handed-over session, once; None if there is none (any more)."""
-        status, body = self._call("POST", f"/logins/{self._id(window_id)}/result")
-        if status in (404, 409):
-            return None
-        if status != 200 or not isinstance(body, dict):
-            raise LoginUnavailable(f"result {status}")
-        return body
+        """The handed-over session, once; None if there is none (any more). ``LoginUnavailable`` means the reply may
+        have been lost: calling again on this client within 30 seconds gets the same session, and no other caller
+        can (``Windows.take_with_receipt``)."""
+        path = f"/logins/{self._id(window_id)}/result"
+        with self._handover:
+            receipt = self._receipts.setdefault(window_id, secrets.token_urlsafe(24))
+            while len(self._receipts) > MAX_RECEIPTS:
+                del self._receipts[next(iter(self._receipts))]
+            status, body = self._call("POST", path, {"receipt": receipt})
+            if status not in (404, 409) and (status != 200 or not isinstance(body, dict)):
+                raise LoginUnavailable(f"result {status}")
+            del self._receipts[window_id]
+        return body if status == 200 else None
 
     def close(self, window_id: str, *, cancel_only: bool = False) -> None:
         if cancel_only:

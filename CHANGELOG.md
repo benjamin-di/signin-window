@@ -1,5 +1,36 @@
 # Changelog
 
+## [1.0.0] - 2026-12-22
+
+_Version policy: first stable release. Nothing documented breaks since 0.21.0; the major version marks the start of semantic versioning._
+
+### Changed
+
+- The documented API is stable: it follows semantic versioning, and applications can depend on `signin-window>=1,<2`.
+- A stopping `Relay.lifespan()` cancels its `starting` and `waiting` windows at once (waiting up to 5 seconds for the login service) and leaves `saving` ones to finish. Their links lived only in that process, so nobody could have finished them.
+- A newer window for the same `key` waits up to 10 seconds for the older one's slot. Before, it cancelled the older window and was then refused as busy. Of several starts waiting for one key, only the newest goes on.
+- `LoginClient.start()` waits up to 45 seconds, longer than the service may need to answer.
+- A link's state is `starting` while the login service opens its window.
+
+### Added
+
+- `Windows(abandon_after=...)` (at least 15 seconds; off by default): a `starting` or `waiting` window that nobody has asked for or watched for that long ends `cancelled` with the error `abandoned`, so a caller that crashed, or never got the reply that named its window, no longer holds a slot until the time limit. A `saving` window is never abandoned.
+- `POST /logins/{id}/result` accepts a `receipt` (`Windows.take_with_receipt()`): the same receipt gets the same session again for 30 seconds. `LoginClient.result()` sends one, and the relay asks again at its next poll when the reply was lost, instead of losing the sign-in. Without a receipt, and after a success, a session is still handed over once.
+- The relay logs a warning when a window opens and `Relay.lifespan()` is not running: a person who signs in there and closes the page loses the sign-in.
+- CI runs the whole end-to-end check on noVNC 1.7.0 beside 1.6.0.
+
+### Fixed
+
+- Requests for unknown links are no longer counted once they are refused: a flood kept every one in memory for ten minutes, and one address could use up the shared limit.
+- A backend that breaks off or returns an incomplete start reply leaves the link `failed`, so the person can try again, not `starting` for ever.
+- An object with an `async def __call__` works as a runner.
+- `idna`, which `signin_window.connections` imports, is a declared dependency.
+
+### Upgrade
+
+- Action required: None to keep the current behaviour. Change the dependency to `signin-window>=1,<2`. Mount `Relay.lifespan()` once for the life of the process if you have not (a test that enters it around every request now closes its window in between), and then set `abandon_after=120` on the login service's `Windows`. The relay and the login service can be upgraded in either order.
+- Rollback: compatible with `v0.21.0` once no caller passes `abandon_after=` or uses `take_with_receipt()`.
+
 ## [0.21.0] - 2026-12-12
 
 ### Added

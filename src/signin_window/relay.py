@@ -68,6 +68,8 @@ FIELD = re.compile(r"[a-z_][a-z0-9_]{0,39}\Z")
 ACTIVE = ("starting", "waiting", "saving")
 CANCELLABLE = ("starting", "waiting")
 FINAL = ("connected",)
+STOP_WAIT = 5.0  # how long a stopping relay waits for the login service to close its open windows
+HANDOVER_WAIT = 60.0  # a lost hand-over nobody asks for again is given up: longer than the service can repeat it
 MISS_WINDOW, MISSES_PER_ADDRESS, MISSES_TOTAL = 10 * 60, 20, 200  # requests for ids that do not exist
 HEADERS = {
     "Cache-Control": "no-store",
@@ -145,6 +147,8 @@ class Link:
     layout: str = ""
     _purged: bool = field(default=False, repr=False)
     _drain_fences: int = field(default=0, repr=False)
+    #: The session was asked for and the last reply was lost: when to stop waiting for the next attempt.
+    _taking: float | None = field(default=None, repr=False)
     reopened: bool = False
 
     def show(self, **fields: object) -> None:
@@ -268,23 +272,24 @@ class KeySnapshot:
 
 class Misses:
     """Requests for link ids that do not exist, per address and in total: guessing is slowed long before it could
-    matter."""
+    matter. Only accepted misses are kept, so a flood keeps nothing and one address cannot use up everyone's."""
 
     def __init__(self) -> None:
-        self.by_address: dict[str, collections.deque] = {}
-        self.total: collections.deque = collections.deque()
+        self.total: collections.deque[tuple[float, str]] = collections.deque()
+        self.by_address: dict[str, int] = {}  # how many of ``total`` each address has
 
     def allowed(self, address: str, now: float) -> bool:
-        if len(self.by_address) > 10_000:
-            self.by_address.clear()
-        for queue in (self.total, self.by_address.setdefault(address, collections.deque())):
-            while queue and now - queue[0] > MISS_WINDOW:
-                queue.popleft()
-        return len(self.total) < MISSES_TOTAL and len(self.by_address[address]) < MISSES_PER_ADDRESS
+        while self.total and now - self.total[0][0] > MISS_WINDOW:
+            _, old = self.total.popleft()
+            self.by_address[old] -= 1
+            if not self.by_address[old]:
+                del self.by_address[old]
+        return len(self.total) < MISSES_TOTAL and self.by_address.get(address, 0) < MISSES_PER_ADDRESS
 
     def record(self, address: str, now: float) -> None:
-        self.total.append(now)
-        self.by_address.setdefault(address, collections.deque()).append(now)
+        if self.allowed(address, now):
+            self.total.append((now, address))
+            self.by_address[address] = self.by_address.get(address, 0) + 1
 
 
 def forwarded_for(request: Request | WebSocket) -> str:
@@ -331,14 +336,21 @@ class Relay:
         self._draining: dict[str, int] = {}
         self._misses = Misses()
         self._lock = threading.Lock()
+        self._lifespans = 0  # running lifespans: they follow every window
+        self._stops = 0  # how often the last one ended: what was under way then must open or cancel nothing after
+        self._warned = False
         self._hooks = threading.Lock()  # one hook at a time: a check and the write that follows go together
 
     # -- links ----------------------------------------------------------------------------------------------------
 
     @contextlib.asynccontextmanager
     async def lifespan(self):
-        """Reconcile completion and expiry without a connected page.
+        """Reconcile completion and expiry without a connected page, and close open windows at the end.
 
+        Links live in this process only, so nobody could finish a window it leaves behind: on shutdown each
+        ``starting`` or ``waiting`` window is cancelled at once, waiting up to ``STOP_WAIT`` for the login service,
+        and its slot is free for the next process. A ``saving`` window is left to finish. Without the lifespan only
+        the page's own requests follow a window: a person who signs in and closes the page loses the sign-in.
         Mount once when using ``routes``; ``app`` installs this automatically.
         Backends and hooks must honor their own bounded I/O timeouts.
         """
@@ -356,22 +368,58 @@ class Relay:
                     await asyncio.wait_for(stop.wait(), timeout=0.25 if has_work else 1.0)
 
         task = asyncio.create_task(follow())
+        self._lifespans += 1
         try:
             yield self
         finally:
+            self._lifespans -= 1
             stop.set()
+            deadline = time.monotonic() + STOP_WAIT
+            closing = [] if self._lifespans else self._close_open_windows()  # before the outstanding poll returns
             await task  # never abandon a completion hook in a worker during shutdown
+            while any(thread.is_alive() for thread in closing) and time.monotonic() < deadline:
+                await asyncio.sleep(0.02)
+
+    def _close_open_windows(self) -> list[threading.Thread]:
+        self._stops += 1
+        with self._lock:
+            links = {link.id: link for link in (*self._links.values(), *self._retired.values())}
+            for link in links.values():
+                if link.state in CANCELLABLE:
+                    link.closed = True  # a start still in flight closes its own window
+
+        def close(link: Link) -> None:
+            # Without the link's lock, which a slow poll or start may hold. The service decides by the window's state
+            # now, not the one last seen here: it never cancels a window that is saving, and one may have reopened.
+            window_id = link.window_id
+            if window_id is not None:
+                with contextlib.suppress(LoginUnavailable):
+                    self._backend_close(window_id, cancel_only=True)
+            if link.state in CANCELLABLE:
+                self._retire(link)
+
+        # Daemon threads: a login service that does not answer must not hold up the host's shutdown.
+        closing = [
+            threading.Thread(target=close, args=(link,), daemon=True) for link in links.values() if link.state in ACTIVE
+        ]
+        for thread in closing:
+            thread.start()
+        return closing
 
     def tick(self) -> None:
-        now = self._clock()
+        now, stops = self._clock(), self._stops
         with self._lock:
             self._expire(now)
             links = list(self._links.values())
             retired = list(self._retired.values())
         for link in links:
+            if stops != self._stops:
+                return
             if not link.closing and link.next_poll <= now:
                 self.advance(link)
         for link in retired:
+            if stops != self._stops:
+                return
             if link._purged:
                 with self._lock:
                     self._retired.pop(link.id, None)
@@ -914,6 +962,14 @@ class Relay:
             return [link for link in self._links.values() if link.key == key]
 
     def _expire(self, now: float) -> None:
+        for link in [*self._links.values(), *self._retired.values()]:
+            if link._taking is not None and now > link._taking and link.lock.acquire(blocking=False):
+                try:  # nobody asked again in time (no lifespan and no page): the session is gone
+                    if link._taking is not None and now > link._taking:  # not settled while this waited its turn
+                        link.window_id, link._taking, link.layout, link.state = None, None, "", "failed"
+                        self._retired.pop(link.id, None)
+                finally:
+                    link.lock.release()
         for link in [x for x in self._links.values() if now > x.expires]:
             self._links.pop(link.id, None)
             link.closed = True
@@ -932,9 +988,10 @@ class Relay:
             link = self._links.get(link_id) if LINK_ID.match(link_id or "") else None
             if link is not None:
                 return link
-            allowed = self._misses.allowed(address, now)
+            if not self._misses.allowed(address, now):
+                return "limited"
             self._misses.record(address, now)
-            return "expired" if allowed else "limited"
+            return "expired"
 
     def _retire(self, link: Link, *, force: bool = False) -> None:
         """Close a replaced or expired link's window, once any start or poll on it has finished."""
@@ -1021,8 +1078,15 @@ class Relay:
         return link.state not in FINAL and (link.starts < self.max_starts or link.state in ACTIVE)
 
     def start(self, link: Link, layout: str) -> None:
+        stops = self._stops  # before waiting for the link: another start may hold it until after a shutdown
         with link.lock:
-            if self._is_fenced(link) or link.state in ACTIVE or link.state in FINAL or link.starts >= self.max_starts:
+            if (
+                stops != self._stops
+                or self._is_fenced(link)
+                or link.state in ACTIVE
+                or link.state in FINAL
+                or link.starts >= self.max_starts
+            ):
                 return
             if self._before_start is not None:
                 with self._hooks:
@@ -1034,23 +1098,29 @@ class Relay:
                 if refused is not None:
                     link.state = refused if refused in self.text.outcomes else "failed"
                     return
+            if stops != self._stops:
+                return  # the host shut down meanwhile
             link.starts += 1
+            link.state = "starting"  # the service may take a while to answer; the page says so meanwhile
             chosen = layout if layout in ("phone", "desktop") else "desktop"
             try:
                 window = self.backend.start(chosen, **link.params)
+                window_id, returned_layout, view_token = window["id"], window.get("layout"), window.get("view_token")
             except LoginBusy:
                 link.state = "busy"
                 return
             except LoginUnavailable:
                 link.state = "failed"
                 return
-            returned_layout = window.get("layout")
-            link.reopened = False
-            link.window_id, link.state, link.host = window["id"], "starting", ""
+            except BaseException:
+                link.state = "failed"  # not "starting" for ever: the person can try again
+                raise
+            link.reopened, link._taking = False, None
+            link.window_id, link.host = window_id, ""
             link.layout = str(returned_layout) if returned_layout in ("phone", "desktop") else chosen
             link.viewer_revoked = False
-            link.view_token = str(window["view_token"]) if window.get("view_token") else None  # or in a later state
-            if self._is_fenced(link):
+            link.view_token = str(view_token) if view_token else None  # or in a later state
+            if self._is_fenced(link) or stops != self._stops:
                 self._close(link)
                 return
             log.info("%s opened a sign-in window", link.key)
@@ -1062,9 +1132,10 @@ class Relay:
         try:
             if link._purged or link.closing or link.state not in ACTIVE or link.window_id is None:
                 return
-            now = self._clock()
+            now, stops = self._clock(), self._stops
             try:
-                window = self.backend.state(link.window_id)
+                # Once the session was asked for, the window reads "closed" even if the reply was lost: ask again.
+                window = {"state": "signed_in"} if link._taking is not None else self.backend.state(link.window_id)
             except LoginUnavailable:
                 # Keep transient backend failures recoverable across multiple retries.
                 link.poll_failures += 1
@@ -1075,8 +1146,11 @@ class Relay:
                     link.reopened = False
                     link.state = "failed"
                 return
-            link.host = str(window.get("host") or "")[:100]
+            if link._taking is None:
+                link.host = str(window.get("host") or "")[:100]
             state = str(window.get("state") or "")
+            if state in CANCELLABLE and stops != self._stops:
+                return  # seen before the shutdown, which cancels the window itself
             if state in ACTIVE:
                 link.poll_failures = 0
                 link.next_poll = now + 1.0
@@ -1102,12 +1176,14 @@ class Relay:
                     session = self.backend.result(window_id)
                 except LoginUnavailable:
                     # Keep window_id intact for retry while within bounded failure budget.
+                    link._taking = now + HANDOVER_WAIT
+                    link.state, link.reopened = "saving", False  # nothing may drop it now
                     link.poll_failures += 1
                     link.next_poll = now + min(1.0 * (2 ** min(link.poll_failures - 1, 3)), 8.0)
                     if link.poll_failures < 5 or now <= link.expires + 60:
                         return
                     session = None
-                link.poll_failures = 0
+                link.poll_failures, link._taking = 0, None
                 link.window_id, link.view_token, link.layout = None, None, ""
                 outcome = self._run_hook(self._on_signed_in, link, session) if session else "failed"
             else:
@@ -1210,6 +1286,9 @@ class Relay:
                 return link
             layout = str((await body(request)).get("layout"))
             await anyio.to_thread.run_sync(self.start, link, layout)
+            if not self._lifespans and not self._warned:
+                self._warned = True
+                log.warning("Relay.lifespan() is not running: a sign-in is lost if its page closes before it is saved")
             return reply(link)
 
         async def state(request: Request) -> Response:

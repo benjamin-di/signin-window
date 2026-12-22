@@ -39,9 +39,10 @@ Documentation-only changes need `git diff --check` and link checks.
   runner's work in progress. The relay keeps the window's view token for the life of the window so a reopened window
   can be bridged without the service issuing the token twice; bridging still requires `waiting` and the token, and
   the token is cleared on close, replace, expiry and completion and never put in public state, a page, a log line or
-  a `repr`. A session crosses from the service to the server once (`POST /logins/{id}/result`) and is never part of a
+  a `repr`. A session crosses from the service to the server once (`POST /logins/{id}/result`; only the receipt
+  that took it can have it repeated, for `RECEIPT_TTL`) and is never part of a
   state, a page or a log line.
 - `static/paste.js` is noVNC-version-sensitive (it imports `app/ui.js` and the keysym tables): test it against the
   noVNC release the README names.
-- The public API is what `README.md` documents. Within 0.x, a minor version may change it; say how in the release
-  notes.
+- The public API is what `README.md` documents, and follows semantic versioning: applications pin `>=1,<2`. Only a
+  major version may break it; say how in the release notes.

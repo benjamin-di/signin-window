@@ -71,6 +71,10 @@ ENDED_TTL = 5 * 60  # an ended window stays readable this long
 STATE = re.compile(r"[a-z][a-z0-9_]{0,39}\Z")
 MAX_INFO = 200  # characters per public info field
 MAX_REOPENS = 8  # maximum number of times a single window may reopen from saving
+RECEIPT_TTL = 30  # a taken session can be asked for again this long, only with the receipt that took it
+RECEIPT = re.compile(r"[A-Za-z0-9_-]{16,64}\Z")
+REPLACE_WAIT = 10.0  # how long a newer window for a key waits for the older one to give up its slot
+MIN_ABANDON_AFTER = 15  # longer than the relay ever waits between two polls of one window
 
 
 class Busy(Exception):
@@ -118,6 +122,10 @@ class Window:
     _reopen_count: int = field(default=0, repr=False)
     _reopen_granted: float = field(default=0.0, repr=False)
     _shutting_down: threading.Event = field(default_factory=threading.Event, repr=False)
+    #: When somebody last asked for this window or watched it (None: not handed out yet).
+    _followed_at: float | None = field(default=None, repr=False)
+    #: The receipt that took the session, the session, and when: kept for ``RECEIPT_TTL``.
+    _taken: tuple[str, dict[str, Any], float] | None = field(default=None, repr=False)
 
     @property
     def display(self) -> str:
@@ -236,6 +244,11 @@ class Windows:
     ``lock``, if given, is held while a runner runs (a keeper that uses the same browser profile takes it too); a
     window that cannot get it within ``lock_wait`` seconds ends ``busy``. Window ``n`` (from 0) uses X display
     ``display_base + n`` and the loopback VNC port ``vnc_base + n``.
+
+    ``abandon_after``, if given, cancels a ``starting`` or ``waiting`` window (error ``abandoned``) that nobody has
+    asked for or watched for that many seconds: its caller restarted, or never got the reply that named it. Set it
+    only if something follows every window (the relay does, inside ``Relay.lifespan()``), and longer than the
+    relay's hooks take. Without it, such a window holds its slot until its time is up.
     """
 
     def __init__(
@@ -255,6 +268,7 @@ class Windows:
         display: str | None = None,
         save_seconds: float = 30,
         on_window_release: Callable[[str], None] | None = None,
+        abandon_after: float | None = None,
     ) -> None:
         if slots < 1 or slots > 9:
             raise ValueError("slots must be 1 to 9")
@@ -269,6 +283,14 @@ class Windows:
                 raise ValueError("xvnc cannot be combined with explicit xvfb or x11vnc")
         if save_seconds <= 0:
             raise ValueError("save_seconds must be positive")
+        if abandon_after is not None and (
+            isinstance(abandon_after, bool)
+            or not isinstance(abandon_after, int | float)
+            or not math.isfinite(abandon_after)
+            or abandon_after < MIN_ABANDON_AFTER
+        ):
+            raise ValueError(f"abandon_after must be at least {MIN_ABANDON_AFTER} seconds")
+        self.abandon_after = abandon_after
         self.display, self.save_seconds = display, save_seconds
         self.runner, self.slots, self.limit = runner, slots, minutes * 60
         self.xvfb: str | None = None if xvnc is not None else ("Xvfb" if xvfb is _UNSET else xvfb)
@@ -283,6 +305,7 @@ class Windows:
         self._cleanup_tasks: set[asyncio.Future[Any]] = set()
         self._guard = threading.Lock()
         self._shutting_down = threading.Event()
+        self._turns: dict[str, object] = {}  # key -> its newest start that has no window yet
 
     def _queue_release(self, window_id: str) -> None:
         """Queue ``window_id`` for ``on_window_release`` (hold ``_guard``); no-op when no hook is set."""
@@ -307,32 +330,32 @@ class Windows:
 
     async def start(self, layout: str = "desktop", params: Mapping[str, Any] | None = None) -> Window:
         """Open a window; ``params["key"]``, if given, names what it signs in (an account, a site): a newer window
-        for the same key cancels the older one."""
+        for the same key cancels the older one, and waits up to ``REPLACE_WAIT`` for its slot if no other is free.
+        Of several starts waiting for one key only the newest goes on; the others are ``Busy``."""
         if layout not in LAYOUTS:
             raise ValueError("layout")
         params = dict(params or {})
         key = str(params["key"]) if params.get("key") is not None else None
-        with self._guard:
-            self._reap()
+        give_up, turn = time.monotonic() + REPLACE_WAIT, object()
+        if key is not None:
+            with self._guard:
+                self._turns[key] = turn
+        try:
+            while True:
+                window, replacing = self._allocate(layout, params, key, turn)
+                self._flush_releases()
+                if window is not None:
+                    break
+                if not replacing or time.monotonic() >= give_up:
+                    raise Busy()
+                await asyncio.sleep(0.05)
+                if self._shutting_down.is_set():
+                    raise Busy()  # close_all may be done already: nothing would close a window opened now
+        finally:
             if key is not None:
-                for other in self._windows.values():
-                    if other.key == key and other.state in ("starting", "waiting"):
-                        self._cancel(other)
-            used = {w.slot for w in self._windows.values() if w.state in ACTIVE}
-            free = [slot for slot in range(self.slots) if slot not in used]
-            if not free:
-                raise_busy = True
-            else:
-                raise_busy = False
-                now = self._clock()
-                window = Window(secrets.token_urlsafe(18), layout, free[0], now, now + self.limit, params, key,
-                                display_base=self.display_base, vnc_base=self.vnc_base, _clock=self._clock,
-                                _limit=self.limit, _guard=self._guard,
-                                _shutting_down=self._shutting_down)  # fmt: skip
-                self._windows[window.id] = window
-        self._flush_releases()
-        if raise_busy:
-            raise Busy()
+                with self._guard:
+                    if self._turns.get(key) is turn:
+                        del self._turns[key]
 
         async def _startup_display() -> None:
             try:
@@ -384,14 +407,53 @@ class Windows:
                 with CancelScope(shield=True):
                     await asyncio.shield(cleanup_task)
             raise
+        with self._guard:
+            window._followed_at = self._clock()  # only now can anybody ask for it
         return window
 
-    def get(self, window_id: str) -> Window | None:
+    def _allocate(
+        self, layout: str, params: dict[str, Any], key: str | None, turn: object
+    ) -> tuple[Window | None, bool]:
+        """A new window in a free slot, or None and whether an older window of ``key`` is giving one up."""
         with self._guard:
+            self._reap()
+            if key is not None and self._turns.get(key) is not turn:
+                return None, False  # a newer start for this key came meanwhile: leave its window alone
+            older = [w for w in self._windows.values() if key is not None and w.key == key]
+            older = [w for w in older if w.state in ("starting", "waiting")]
+            for other in older:
+                self._cancel(other)
+            used = {w.slot for w in self._windows.values() if w.state in ACTIVE}
+            free = [slot for slot in range(self.slots) if slot not in used]
+            if not free:
+                return None, bool(older)
+            now = self._clock()
+            window = Window(secrets.token_urlsafe(18), layout, free[0], now, now + self.limit, params, key,
+                            display_base=self.display_base, vnc_base=self.vnc_base, _clock=self._clock,
+                            _limit=self.limit, _guard=self._guard,
+                            _shutting_down=self._shutting_down)  # fmt: skip
+            self._windows[window.id] = window
+            return window, False
+
+    def get(self, window_id: str) -> Window | None:
+        """The window, if it is still known. Asking for it counts as following it (``abandon_after``)."""
+        with self._guard:
+            window = self._windows.get(window_id)
+            if window is not None:
+                self._follow(window)
             self._reap()
             window = self._windows.get(window_id)
         self._flush_releases()
         return window
+
+    def _follow(self, window: Window) -> None:
+        if window._followed_at is not None:
+            window._followed_at = self._clock()
+
+    def watching(self, window: Window) -> bool:
+        """Whether the live view may go on; a live view that is open counts as following the window."""
+        self._follow(window)
+        return window.state == VIEWABLE
 
     def take(self, window_id: str) -> dict[str, Any] | None:
         """The handed-over session, once; the window is ``closed`` after that."""
@@ -406,6 +468,24 @@ class Windows:
         self._flush_releases()
         return result
 
+    def take_with_receipt(self, window_id: str, receipt: str) -> dict[str, Any] | None:
+        """``take`` for a caller that may lose the reply: the same ``receipt`` (its own, unguessable, 16 to 64
+        URL-safe characters) gets the same session again for ``RECEIPT_TTL`` seconds. Nobody else does.
+
+        Call it on the event loop, like ``build_app`` does, so that two requests cannot interleave."""
+        if not isinstance(receipt, str) or not RECEIPT.match(receipt):
+            raise ValueError("receipt")
+        with self._guard:
+            self._reap()
+            window = self._windows.get(window_id)
+            if window is not None and window._taken is not None:
+                return window._taken[1] if hmac.compare_digest(window._taken[0], receipt) else None
+        result = self.take(window_id)
+        if window is not None and result is not None:
+            with self._guard:
+                window._taken = (receipt, result, self._clock())
+        return result
+
     async def close(self, window_id: str, *, cancel_only: bool = False) -> None:
         """Cancel a window that is still open, or drop a session nobody took (unless ``cancel_only``)."""
         task: asyncio.Task[Any] | None = None
@@ -413,6 +493,8 @@ class Windows:
             window = self._windows.get(window_id)
             if window is None:
                 return
+            if not cancel_only:
+                window._taken = None
             if window.state == "signed_in":
                 if cancel_only:
                     return
@@ -509,6 +591,8 @@ class Windows:
         """Windows past their time are stopped; untaken sessions and ended windows are dropped (hold ``_guard``)."""
         now = self._clock()
         for window in list(self._windows.values()):
+            if window._taken is not None and now - window._taken[2] > RECEIPT_TTL:
+                window._taken = None
             if (
                 window.state == "saving"
                 and window.saving_at is not None
@@ -517,6 +601,15 @@ class Windows:
                 self._cancel(window)
                 continue
             if window.state in ("starting", "waiting") and now > window.deadline:
+                self._cancel(window)
+            elif (
+                self.abandon_after is not None
+                and window.state in ("starting", "waiting")
+                and window._followed_at is not None
+                and now - window._followed_at > self.abandon_after
+            ):
+                if not window.cancelled.is_set():
+                    window.error = "abandoned"
                 self._cancel(window)
             elif window.state == "signed_in" and window.result_at is not None and now - window.result_at > RESULT_TTL:
                 window.result = None
@@ -555,7 +648,7 @@ class Windows:
                     return
             if window.cancelled.is_set():
                 raise asyncio.CancelledError
-            if inspect.iscoroutinefunction(self.runner):
+            if _is_async(self.runner):
                 result = await self.runner(window)
             else:
                 result = await self._in_thread(window)
@@ -746,6 +839,11 @@ class Windows:
         window.procs.clear()
 
 
+def _is_async(runner: Any) -> bool:
+    """Whether calling ``runner`` gives a coroutine: an ``async def``, or an object whose ``__call__`` is one."""
+    return inspect.iscoroutinefunction(runner) or inspect.iscoroutinefunction(type(runner).__call__)
+
+
 def _xvnc_args(xvnc: str, display: str, width: int, height: int, vnc_port: int) -> list[str]:
     """Loopback IPv4-only Xvnc argv with no TCP X11, no RFB clipboard or client resize, and a neutral desktop name."""
     return [
@@ -902,6 +1000,7 @@ def build_app(
         POST   /logins               {"layout": "phone"|"desktop", ...} -> 201 {id, state, view_token, ...} | 503
         GET    /logins/{id}          -> {id, state, host, error, layout, ...the runner's report}
         POST   /logins/{id}/result   -> the handed-over session, once | 409 not (or no longer) signed in
+                                        ({"receipt": ...} gets it again for RECEIPT_TTL if the reply was lost)
         DELETE /logins/{id}          -> 204: cancel the window, or drop an untaken session
         WS     /logins/{id}/vnc?t=   -> the window's remote-desktop stream (RFB) for noVNC, while ``waiting``
         GET    /view/{id}?t=         -> a plain page showing the window (for a person on the service's own network)
@@ -948,7 +1047,15 @@ def build_app(
         window_id = request.path_params["id"]
         if windows.get(window_id) is None:
             return JSONResponse({"error": "unknown"}, status_code=404)
-        session = windows.take(window_id)
+        try:
+            body = await request.json()
+        except ValueError:  # no body: a caller without a receipt
+            body = {}
+        receipt = body.get("receipt") if isinstance(body, dict) else None
+        try:
+            session = windows.take(window_id) if receipt is None else windows.take_with_receipt(window_id, receipt)
+        except ValueError:
+            return JSONResponse({"error": "bad_request"}, status_code=400)
         if session is None:
             return JSONResponse({"error": "not_signed_in"}, status_code=409)
         return JSONResponse(session, headers={"Cache-Control": "no-store"})
@@ -997,7 +1104,7 @@ def build_app(
         except OSError:
             await ws.close(code=1011)
             return
-        await _pipe(ws, reader, writer, lambda: window.state == VIEWABLE)
+        await _pipe(ws, reader, writer, lambda: windows.watching(window))
 
     all_routes: list[BaseRoute] = [
         Route("/health", health),

@@ -48,7 +48,9 @@ def test_only_the_client_reaches_the_network():
     for path in PYTHON:
         found = network(imports(path))
         if path.name == "client.py":
-            assert found <= {"urllib.request", "websockets.asyncio.client", "websockets.exceptions"}, found
+            assert found <= {"urllib.request", "http.client", "websockets.asyncio.client", "websockets.exceptions"}, (
+                found
+            )
         elif path.name == "delegation.py":  # optional fixed issuer/resource OAuth protocol requests
             assert found <= {"httpx2"}, found
         elif path.name == "service.py":  # its own VNC servers' ports on loopback

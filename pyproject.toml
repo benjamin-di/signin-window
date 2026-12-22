@@ -1,6 +1,6 @@
 [project]
 name = "signin-window"
-version = "0.21.0"
+version = "1.0.0"
 description = "Human sign-in windows, durable session maintenance and optional bounded browser challenges for self-hosted services"
 readme = "README.md"
 license = "MIT"
@@ -9,7 +9,7 @@ authors = [{ name = "benjamin-di" }]
 requires-python = ">=3.11"
 keywords = ["mcp", "model-context-protocol", "sign-in", "login", "novnc", "remote-browser", "playwright"]
 classifiers = [
-    "Development Status :: 3 - Alpha",
+    "Development Status :: 5 - Production/Stable",
     "Framework :: AsyncIO",
     "Intended Audience :: Developers",
     "Operating System :: POSIX :: Linux",
@@ -23,6 +23,7 @@ classifiers = [
 ]
 dependencies = [
     "anyio>=4",
+    "idna>=2.8",
     "starlette>=0.40,<2",
     "websockets>=13",
 ]

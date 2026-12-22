@@ -57,11 +57,10 @@ and deployment receipts belong to their own repositories.
    mirrors through their normal reviewed export/release process; documentation
    publication alone needs no compatible consumer runtime upgrade. Never include
    account or deployment facts in reusable docs or fixtures.
-4. **Revisit acknowledged remote transfer only for a demonstrated need.** If a
-   consumer needs recovery after lost acknowledgement, first specify idempotency,
-   expiry, original-consumer binding and compatibility with the one-time result
-   endpoint. Kept backends do not require a new transfer protocol. Do not report
-   the current authenticated relay as an acknowledged transactional transfer.
+4. **Keep remote transfer small.** A lost reply is repeated to the receipt that
+   took the session, for 30 seconds. That is not a transactional transfer: a
+   server that crashes after receiving a session, before storing it, needs a new
+   sign-in. Kept backends do not hand a session over at all.
 
 Completion requires consumer acceptance, not a new framework or a larger API.
 Use existing source gates, synthetic browser harnesses and release tooling;

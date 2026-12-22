@@ -20,7 +20,7 @@ The paste add-on's browser test needs Playwright's Chromium:
   (`tests/test_safety.py`). A change that automates a sign-in will not be taken.
 - **Only `client.py` talks to the network**, and only to the login service.
 - **No personal data** in code, tests, fixtures, docs or commit messages: use `example.com` and invented values.
-- Keep the API stable within a minor version; say in the pull request what a change does to existing users.
+- Keep the documented API compatible within a major version; say in the pull request what a change does to existing users.
 
 AGENTS.md has the same rules for coding agents.
 

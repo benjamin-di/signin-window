@@ -65,7 +65,8 @@ async def sign_in(window: Window) -> dict | None:
 
 
 def main() -> None:
-    windows = Windows(sign_in, slots=1, minutes=15)
+    # server.py runs its relay's lifespan, which follows every window: one nobody follows gives its slot back.
+    windows = Windows(sign_in, slots=1, minutes=15, abandon_after=120)
     app = build_app(
         windows,
         token=os.environ["SIGNIN_TOKEN"],
