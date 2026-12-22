@@ -248,7 +248,8 @@ class Windows:
     ``abandon_after``, if given, cancels a ``starting`` or ``waiting`` window (error ``abandoned``) that nobody has
     asked for or watched for that many seconds: its caller restarted, or never got the reply that named it. Set it
     only if something follows every window (the relay does, inside ``Relay.lifespan()``), and longer than the
-    relay's hooks take. Without it, such a window holds its slot until its time is up.
+    relay's hooks take. Without it, such a window holds its slot until its time is up. A window that signed in
+    before, ``saving`` or reopened, is never abandoned.
     """
 
     def __init__(
@@ -605,6 +606,7 @@ class Windows:
             elif (
                 self.abandon_after is not None
                 and window.state in ("starting", "waiting")
+                and not window.reopened  # signed in before: its runner ends it, by the reopening's own deadline
                 and window._followed_at is not None
                 and now - window._followed_at > self.abandon_after
             ):
@@ -1065,8 +1067,9 @@ def build_app(
         await windows.close(request.path_params["id"], cancel_only=cancel_only)
         return Response(status_code=204)
 
-    async def cancel_window(request: Request) -> Response:
-        await windows.close(request.path_params["id"], cancel_only=True)
+    async def cancel(request: Request) -> Response:
+        keep = request.query_params.get("keep_reopened") == "1"
+        await cancel_window(windows, request.path_params["id"], keep_reopened=keep)
         return Response(status_code=204)
 
     def viewable(window_id: str, view_token: str) -> Window | None:
@@ -1111,7 +1114,7 @@ def build_app(
         Route("/logins", start, methods=["POST"]),
         Route("/logins/{id}", state, methods=["GET"]),
         Route("/logins/{id}", close, methods=["DELETE"]),
-        Route("/logins/{id}/cancel", cancel_window, methods=["POST"]),
+        Route("/logins/{id}/cancel", cancel, methods=["POST"]),
         Route("/logins/{id}/result", result, methods=["POST"]),
         WebSocketRoute("/logins/{id}/vnc", vnc),
         *routes,
@@ -1131,6 +1134,14 @@ def build_app(
 
     middleware = [Middleware(BearerOnly, token=token, direct_view=direct_view)]
     return Starlette(routes=all_routes, middleware=middleware, lifespan=lifespan)
+
+
+async def cancel_window(windows: Windows, window_id: str, *, keep_reopened: bool = False) -> None:
+    """Cancel a window that is still open; with ``keep_reopened``, not one that signed in before and was reopened."""
+    window = windows._windows.get(window_id)
+    if keep_reopened and window is not None and window.reopened:
+        return
+    await windows.close(window_id, cancel_only=True)
 
 
 async def _pipe(ws: WebSocket, reader: asyncio.StreamReader, writer: asyncio.StreamWriter,

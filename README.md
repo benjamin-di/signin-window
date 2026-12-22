@@ -303,7 +303,8 @@ A window ends in one of two ways:
   you. If the site asks for another confirmation (such as a code or app approval) while saving, call
   `window.reopen(seconds)` to return the window to `waiting` with `reopened: true` in its public state and a new
   deadline. A reopened window is an ordinary `waiting` window in every other respect: closing, replacing, cancelling,
-  restarting or expiring it works just like any `waiting` window and discards the runner's work in progress. Each
+  restarting or expiring it works just like any `waiting` window and discards the runner's work in progress. Only a
+  relay that stops, and `abandon_after`, leave it to its runner. Each
   window allows at most `MAX_REOPENS` (8) reopens and at most the service's window limit (`minutes * 60`) in total
   granted seconds; each grant is `min(seconds, limit - already granted)` and is charged in full when granted,
   independent of how long the view stays open. `reopen()` returns `False` once either bound is exhausted, the window
@@ -335,8 +336,9 @@ same key cancel the older and take over its slot), `title` for the plain view pa
 Set `abandon_after=120` (seconds) when a relay with its `lifespan()` follows every window: a `starting` or
 `waiting` window that nobody has asked for or watched for that long ends `cancelled` with the error `abandoned`, so
 a server that crashed, or never got the reply that named its window, does not hold a slot until the time limit. A
-`saving` window is never abandoned. Choose a time longer than your relay hooks take. A relay that shuts down
-normally closes its open windows itself, at once. Without the lifespan, only the page's own requests follow a
+window that signed in is never abandoned, whether it is `saving` or reopened for another confirmation. Choose a time
+longer than your relay hooks take. A relay that shuts down normally closes the other open windows itself, at once.
+Without the lifespan, only the page's own requests follow a
 window: someone who signs in and closes the page loses the sign-in (the relay logs a warning).
 
 The service's API (`build_app`): `POST /logins`, `GET /logins/{id}`, `POST /logins/{id}/result` (the session, once),
@@ -389,7 +391,7 @@ return {"url": link.url, "expires_at": link.expires_at}
 ```
 
 A link works for `link_ttl` (20 minutes) and one successful sign-in, up to `max_starts` windows (a reload or "try
-again" opens a new one); a newer link for the same key replaces it, and each key gets `links_per_hour` links. Its id
+again" opens a new one; a try the login service refuses as busy does not count); a newer link for the same key replaces it, and each key gets `links_per_hour` links. Its id
 has 192 random bits; requests for ids that do not exist are counted per client address (from `X-Forwarded-For`, or
 your `client_address`) and slowed long before guessing could matter, without ever locking a real link out.
 
@@ -412,7 +414,7 @@ for the life of the window so the reopened `waiting` window can be bridged again
 never appears in public state, a page, a log line or a `repr`), and exposes `reopened: true` in `Link.public()` while
 `waiting` so the page can show `PageText.reopened`. In every other respect a reopened window behaves like any
 `waiting` window: closing, replacing, cancelling or restarting it cancels the window and discards the runner's work
-in progress. Upgrade the relay before any runner calls `Window.reopen()`, because an older relay drops the view token
+in progress. A relay that stops is the exception: it leaves the window to its runner. Upgrade the relay before any runner calls `Window.reopen()`, because an older relay drops the view token
 on `saving` and cannot show a reopened window.
 
 `PageText` holds everything the page says (`{service}` and `{label}` work in all of it): `service`, `title`,

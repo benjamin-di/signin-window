@@ -89,8 +89,13 @@ class LocalBackend:
 
         return self._run(take())
 
-    def close(self, window_id: str, *, cancel_only: bool = False) -> None:
-        self._run(self.windows.close(window_id, cancel_only=cancel_only))
+    def close(self, window_id: str, *, cancel_only: bool = False, keep_reopened: bool = False) -> None:
+        from .service import cancel_window
+
+        if cancel_only:
+            self._run(cancel_window(self.windows, window_id, keep_reopened=keep_reopened))
+        else:
+            self._run(self.windows.close(window_id, cancel_only=False))
 
     def static(self, path: str, window_id: str | None = None) -> tuple[int, bytes, str]:
         import mimetypes
@@ -222,7 +227,7 @@ class LoginClient:
     def start(self, layout: str = "desktop", **params: Any) -> dict[str, Any]:
         """Open a window: {id, state, view_token, ...}. ``params`` go to the service's ``start_params``."""
         status, body = self._call("POST", "/logins", {**params, "layout": layout}, timeout=START_TIMEOUT)
-        if status == 503:
+        if status == 503 and body == {"error": "busy"}:  # the service's own answer: no window opened
             raise LoginBusy("busy")
         if status != 201 or not isinstance(body, dict) or not body.get("id") or not body.get("view_token"):
             raise LoginUnavailable(f"start {status}")
@@ -252,11 +257,13 @@ class LoginClient:
             del self._receipts[window_id]
         return body if status == 200 else None
 
-    def close(self, window_id: str, *, cancel_only: bool = False) -> None:
+    def close(self, window_id: str, *, cancel_only: bool = False, keep_reopened: bool = False) -> None:
+        """Close a window, or with ``cancel_only`` only cancel one that is still open; see ``Windows.close``."""
         if cancel_only:
             # Distinct endpoint so older login services (plain-text 404/405) never raise "not json"
             # and never run a destructive DELETE on signed_in results.
-            status, _, _ = self._raw("POST", f"/logins/{self._id(window_id)}/cancel")
+            keep = "?keep_reopened=1" if keep_reopened else ""
+            status, _, _ = self._raw("POST", f"/logins/{self._id(window_id)}/cancel{keep}")
             if status in (200, 204, 404, 405):
                 return
             raise LoginUnavailable(f"cancel {status}")

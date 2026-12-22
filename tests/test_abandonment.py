@@ -15,7 +15,7 @@ import pytest
 from starlette.applications import Starlette
 from starlette.testclient import TestClient
 
-from signin_window.client import MAX_RECEIPTS, LocalBackend, LoginClient, LoginUnavailable
+from signin_window.client import MAX_RECEIPTS, LocalBackend, LoginBusy, LoginClient, LoginUnavailable
 from signin_window.relay import HANDOVER_WAIT, MISS_WINDOW, MISSES_PER_ADDRESS, MISSES_TOTAL, Misses, Relay
 from signin_window.service import RECEIPT_TTL, Busy, Windows, build_app
 
@@ -106,6 +106,32 @@ def test_saving_is_never_abandoned():
             assert window.state == "saving" and not window.cancelled.is_set()
             done.set()
             await until(lambda: window.state == "connected")
+
+    asyncio.run(scenario())
+
+
+def test_a_window_reopened_for_a_second_confirmation_is_never_abandoned():
+    async def scenario():
+        clock, go = Clock(), asyncio.Event()
+
+        async def runner(window):
+            window.waiting("example.com")
+            window.saving()
+            assert window.reopen(300)
+            await go.wait()
+            window.saving()
+            return {"files": ["fetched before"]}
+
+        windows = no_display(Windows(runner, slots=1, abandon_after=60, clock=clock))
+        window = await windows.start()
+        await until(lambda: window.reopened)
+        clock.now += 200
+        with windows._guard:
+            windows._reap()
+        assert window.state == "waiting" and not window.cancelled.is_set()
+        go.set()
+        await until(lambda: window.ended_at is not None)
+        assert window.state == "signed_in"
 
     asyncio.run(scenario())
 
@@ -600,34 +626,138 @@ def test_only_the_last_lifespan_closes_windows_and_an_unopened_link_stays_usable
 def test_a_relay_that_stops_leaves_a_saving_window_alone():
     backend = Backend("saving")
     link = relay_run(backend)
-    # The service itself decides: it cancels only what is still starting or waiting.
-    assert backend.closed == [("w" * 20, True)] and backend.live == link.state == "saving"
+    assert backend.closed == [] and backend.live == link.state == "saving"
 
 
-def test_a_stopping_relay_closes_a_window_that_reopened_since_its_last_poll(tmp_path):
+@pytest.mark.parametrize("seen", ["waiting", "saving", "reopened"])
+def test_a_stopping_relay_leaves_a_reopened_window_to_its_runner(tmp_path, seen):
+    """It signed in before: the runner may still hand over what it has when nobody answers the second question."""
+
     async def scenario():
-        reopen = asyncio.Event()
+        signed_in, reopen, unanswered = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
         async def runner(window):
             window.waiting("example.com")
+            await signed_in.wait()
             window.saving()
             await reopen.wait()
             assert window.reopen(60)
-            await asyncio.Event().wait()
+            await unanswered.wait()
+            window.saving()
+            return {"files": ["fetched before"]}
 
         windows = no_display(Windows(runner))
         relay = Relay(LocalBackend(windows, tmp_path), "https://app.example.com/connect")
         async with relay.lifespan():
             link = relay.create("alice")
             await asyncio.to_thread(relay.start, link, "desktop")
-            await until(lambda: link.state == "saving")
-            link.next_poll = float("inf")  # the relay does not see it reopen
-            reopen.set()
+            await until(lambda: link.state == "waiting")
             window = next(iter(windows._windows.values()))
-            await until(lambda: window.state == "waiting")
-        await until(lambda: window.state == "cancelled")
+            if seen == "waiting":
+                link.next_poll = float("inf")  # the relay sees nothing of what follows
+            signed_in.set()
+            if seen != "waiting":
+                await until(lambda: link.state == "saving")
+            if seen == "saving":
+                link.next_poll = float("inf")
+            reopen.set()
+            await until(lambda: link.reopened if seen == "reopened" else window.reopened)
+        unanswered.set()
+        await until(lambda: window.ended_at is not None)
+        assert (window.state, window.result) == ("signed_in", {"files": ["fetched before"]})
 
     asyncio.run(scenario())
+
+
+def kept_runner(go):
+    async def runner(window):
+        window.waiting("example.com")
+        await go.wait()
+        window.saving()
+        return {"files": ["fetched before"]}
+
+    return runner
+
+
+@pytest.mark.parametrize("lost", [False, True])
+def test_a_window_left_to_its_runner_stays_so_whatever_follows_it_later(tmp_path, lost):
+    """Unseen by the relay it reopened: a poll already queued at the stop, or the next lifespan, sees it only then."""
+
+    async def scenario():
+        go, now = asyncio.Event(), [100.0]
+        windows = no_display(Windows(kept_runner(go)))
+        backend = LocalBackend(windows, tmp_path)
+        relay = Relay(
+            backend,
+            "https://app.example.com/connect",
+            on_signed_in=lambda link, session: "connected",
+            clock=lambda: now[0],
+        )
+        state = backend.state
+        async with relay.lifespan():
+            link = relay.create("alice")
+            await asyncio.to_thread(relay.start, link, "desktop")
+            await until(lambda: link.state == "waiting")
+            window = next(iter(windows._windows.values()))
+            window.saving()
+            assert window.reopen(120)
+            if lost:  # the stopping relay cancels, but never learns what became of the window
+                backend.state = lambda window_id: (_ for _ in ()).throw(LoginUnavailable("unreachable"))
+        backend.state = state
+        now[0] += 10
+        await asyncio.to_thread(relay.tick)
+        assert not window.cancelled.is_set()
+        async with relay.lifespan():
+            now[0] += 10
+            await until(lambda: link.reopened and not link.closing)
+            assert not window.cancelled.is_set()
+            now[0] = link.expires + 1  # its runner is followed to the end all the same
+            await until(lambda: link.id not in relay._links)
+            go.set()
+            await until(lambda: window.ended_at is not None)
+            now[0] += 10
+            await until(lambda: link.state == "connected")
+
+    asyncio.run(scenario())
+
+
+def test_the_person_can_still_cancel_a_reopened_window(tmp_path):
+    async def scenario():
+        windows = no_display(Windows(kept_runner(asyncio.Event())))
+        relay = Relay(LocalBackend(windows, tmp_path), "https://app.example.com/connect")
+        async with relay.lifespan():
+            link = relay.create("alice")
+            await asyncio.to_thread(relay.start, link, "desktop")
+            window = next(iter(windows._windows.values()))
+            await until(lambda: window.state == "waiting")
+            window.saving()
+            assert window.reopen(60)
+            await until(lambda: link.reopened)
+            await asyncio.to_thread(relay.cancel, link)
+            assert window.cancelled.is_set()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("stopping", [False, True])
+@pytest.mark.parametrize("over_http", [False, True])
+def test_a_service_that_overrides_close_cancels_and_keeps_like_any(tmp_path, stopping, over_http):
+    class Existing(Windows):
+        async def close(self, window_id, *, cancel_only=False):
+            await super().close(window_id, cancel_only=cancel_only)
+
+    windows = no_display(Existing(forever))
+    with TestClient(build_app(windows, token=TOKEN, novnc_dir=tmp_path)) as http:
+        window = windows.get(http.post("/logins", json={}, headers=AUTH).json()["id"])
+        window.saving()
+        assert window.reopen(60)
+        if over_http:
+            query = "?keep_reopened=1" if stopping else ""
+            assert http.post(f"/logins/{window.id}/cancel{query}", headers=AUTH).status_code == 204
+        else:
+            backend = http.portal.call(LocalBackend, windows, tmp_path)
+            backend.close(window.id, cancel_only=True, keep_reopened=stopping)
+        assert window.cancelled.is_set() is not stopping
 
 
 @pytest.mark.parametrize("hanging", ["close", "state"])
@@ -826,3 +956,84 @@ def test_refused_guesses_keep_nothing_and_one_address_cannot_use_up_everyones():
     assert len(misses.total) == MISSES_TOTAL and len(misses.by_address) <= MISSES_TOTAL
     assert not misses.allowed("e", 1.0)
     assert misses.allowed("a", 1.0 + MISS_WINDOW + 1) and not misses.total and not misses.by_address
+
+
+# -- trying again -----------------------------------------------------------------------------------------------------
+
+
+class Refusing(Backend):
+    """Refuses starts with ``error`` until it is cleared, and counts what it was asked for."""
+
+    def __init__(self, error=None):
+        super().__init__()
+        self.error, self.asked = error, 0
+
+    def start(self, layout="desktop", **params):
+        self.asked += 1
+        if self.error is not None:
+            raise self.error("refused")
+        return super().start(layout, **params)
+
+
+def pressing(backend, **kwargs):
+    """A link's page, and what one press of its button answers."""
+    relay = Relay(backend, "https://app.example.com/connect", **kwargs)
+    link = relay.create("alice")
+    client = TestClient(relay.app(), base_url="https://app.example.com")
+    return link, lambda: client.post(f"/{link.id}/start", json={"layout": "desktop"}).json()["state"]
+
+
+def test_a_busy_refusal_uses_up_none_of_a_links_windows():
+    backend = Refusing(LoginBusy)
+    link, press = pressing(backend, max_starts=2)
+    assert [press() for _ in range(9)] == ["busy"] * 9
+    assert backend.asked == 9, "every press asks the login service again"
+    backend.error = None  # the slot is free
+    assert press() in ("starting", "waiting")
+    assert link.starts == 1
+
+
+def test_a_link_still_opens_no_more_than_its_windows():
+    backend = Refusing()
+    link, press = pressing(backend, max_starts=2)
+    for _ in range(2):
+        press()
+        link.state = "cancelled"
+    backend.error = LoginBusy
+    press()
+    assert backend.asked == 2
+
+
+def test_a_start_whose_reply_was_lost_may_have_opened_a_window_and_counts():
+    backend = Refusing(LoginUnavailable)
+    link, press = pressing(backend, max_starts=2)
+    assert [press() for _ in range(4)] == ["failed"] * 4
+    assert backend.asked == link.starts == 2
+
+
+@pytest.mark.parametrize(
+    ("body", "error"), [(b'{"error": "busy"}', LoginBusy), (b"{}", LoginUnavailable), (b"", LoginUnavailable)]
+)
+def test_only_the_services_own_answer_means_busy(monkeypatch, body, error):
+    """A proxy's 503 may have swallowed the reply to a start that did open a window."""
+    client = LoginClient("http://login.example:8080", TOKEN)
+    monkeypatch.setattr(client, "_raw", lambda *args, **kwargs: (503, body, "application/json"))
+    with pytest.raises(error):
+        client.start()
+
+
+def test_a_used_up_link_keeps_the_outcome_its_application_stored():
+    link, press = pressing(Refusing(), max_starts=1)
+    press()
+    link.state = "verifying"
+    assert press() == "verifying" and link.state == "verifying"
+
+
+def test_a_start_that_is_used_up_leaves_an_open_window_alone():
+    backend = Refusing()
+    link, press = pressing(backend, max_starts=1)
+    press()
+    link.state = "waiting"
+    assert press() == "waiting"
+    link.state = "connected"
+    assert press() == "connected"

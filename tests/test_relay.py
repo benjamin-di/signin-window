@@ -507,8 +507,9 @@ def test_busy_unavailable_cancel_and_the_start_limit(relay, http, backend):
     assert start(http, link)["state"] == "starting"
     assert http.post(path(link) + "/cancel").status_code == 204
     assert state(http, link)["state"] == "cancelled" and backend.closed == ["window-0000000000"]
-    assert start(http, link)["state"] == "starting"  # the fourth start
-    http.post(path(link) + "/cancel")
+    for _ in range(2):  # the third and fourth start: the busy refusal opened nothing and does not count
+        assert start(http, link)["state"] == "starting"
+        http.post(path(link) + "/cancel")
     assert start(http, link)["state"] == "cancelled"  # no fifth
     assert http.get(path(link)).status_code == 404
 

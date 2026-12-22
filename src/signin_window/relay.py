@@ -150,6 +150,8 @@ class Link:
     #: The session was asked for and the last reply was lost: when to stop waiting for the next attempt.
     _taking: float | None = field(default=None, repr=False)
     reopened: bool = False
+    #: The host stopped following it: whatever closes it from now on leaves a window that signed in to its runner.
+    _left: bool = field(default=False, repr=False)
 
     def show(self, **fields: object) -> None:
         """Public fields of the link's state, for its page (never a secret: the page is the id's holder's)."""
@@ -349,7 +351,8 @@ class Relay:
 
         Links live in this process only, so nobody could finish a window it leaves behind: on shutdown each
         ``starting`` or ``waiting`` window is cancelled at once, waiting up to ``STOP_WAIT`` for the login service,
-        and its slot is free for the next process. A ``saving`` window is left to finish. Without the lifespan only
+        and its slot is free for the next process. A window that signed in is left to finish: ``saving``, or
+        reopened for another confirmation, which has its own deadline. Without the lifespan only
         the page's own requests follow a window: a person who signs in and closes the page loses the sign-in.
         Mount once when using ``routes``; ``app`` installs this automatically.
         Backends and hooks must honor their own bounded I/O timeouts.
@@ -384,24 +387,23 @@ class Relay:
         self._stops += 1
         with self._lock:
             links = {link.id: link for link in (*self._links.values(), *self._retired.values())}
-            for link in links.values():
-                if link.state in CANCELLABLE:
-                    link.closed = True  # a start still in flight closes its own window
+            # Not one that signed in before: its runner may still hand over what it has, to a next process say.
+            opened = [link for link in links.values() if link.state in CANCELLABLE and not link.reopened]
+            for link in opened:
+                link.closed = link._left = True  # a start still in flight closes its own window
 
         def close(link: Link) -> None:
             # Without the link's lock, which a slow poll or start may hold. The service decides by the window's state
-            # now, not the one last seen here: it never cancels a window that is saving, and one may have reopened.
+            # now, not the one last seen here: one that signed in meanwhile goes on.
             window_id = link.window_id
             if window_id is not None:
                 with contextlib.suppress(LoginUnavailable):
-                    self._backend_close(window_id, cancel_only=True)
+                    self._backend_close(window_id, cancel_only=True, keep_reopened=True)
             if link.state in CANCELLABLE:
                 self._retire(link)
 
         # Daemon threads: a login service that does not answer must not hold up the host's shutdown.
-        closing = [
-            threading.Thread(target=close, args=(link,), daemon=True) for link in links.values() if link.state in ACTIVE
-        ]
+        closing = [threading.Thread(target=close, args=(link,), daemon=True) for link in opened]
         for thread in closing:
             thread.start()
         return closing
@@ -998,12 +1000,13 @@ class Relay:
         with link.lock:
             self._close(link, force=force)
 
-    def _backend_close(self, window_id: str, *, cancel_only: bool) -> bool:
+    def _backend_close(self, window_id: str, *, cancel_only: bool, keep_reopened: bool = False) -> bool:
         """Return True if a cancel/close was issued, False if the backend lacks atomic cancel_only."""
         if cancel_only:
             sig = inspect.signature(self.backend.close)
             if "cancel_only" in sig.parameters:
-                self.backend.close(window_id, cancel_only=True)  # type: ignore[call-arg]
+                options = {"keep_reopened": True} if keep_reopened and "keep_reopened" in sig.parameters else {}
+                self.backend.close(window_id, cancel_only=True, **options)  # type: ignore[call-arg]
                 return True
             return False
         self.backend.close(window_id)
@@ -1024,7 +1027,7 @@ class Relay:
             # Ask the backend to cancel only cancellable windows (preserving saving/signed_in
             # atomically under service._guard), then read its resulting disposition.
             try:
-                issued = self._backend_close(link.window_id, cancel_only=True)
+                issued = self._backend_close(link.window_id, cancel_only=True, keep_reopened=link._left)
                 window = self.backend.state(link.window_id)
             except LoginUnavailable:
                 link.closing = True
@@ -1034,6 +1037,12 @@ class Relay:
                     self._track_retired_locked(link, reset_poll=False)
                 return
             live_state = str(window.get("state") or "")
+            if link._left and live_state == "waiting" and window.get("reopened"):
+                link.closing, link.reopened, link.state = False, True, "waiting"
+                link.next_poll = self._clock() + 1.0
+                with self._lock:  # followed to its end, also when the link itself expires before
+                    self._track_retired_locked(link, reset_poll=False)
+                return
             if live_state in ("starting", "waiting"):
                 if not issued:
                     # Custom backend lacks atomic cancel_only: revoke viewer access and retain in _retired
@@ -1107,6 +1116,7 @@ class Relay:
                 window = self.backend.start(chosen, **link.params)
                 window_id, returned_layout, view_token = window["id"], window.get("layout"), window.get("view_token")
             except LoginBusy:
+                link.starts -= 1  # no window opened: the person may try until a slot is free
                 link.state = "busy"
                 return
             except LoginUnavailable:
@@ -1115,12 +1125,13 @@ class Relay:
             except BaseException:
                 link.state = "failed"  # not "starting" for ever: the person can try again
                 raise
-            link.reopened, link._taking = False, None
+            link.reopened, link._taking, link._left = False, None, False
             link.window_id, link.host = window_id, ""
             link.layout = str(returned_layout) if returned_layout in ("phone", "desktop") else chosen
             link.viewer_revoked = False
             link.view_token = str(view_token) if view_token else None  # or in a later state
             if self._is_fenced(link) or stops != self._stops:
+                link._left = stops != self._stops
                 self._close(link)
                 return
             log.info("%s opened a sign-in window", link.key)
@@ -1216,6 +1227,7 @@ class Relay:
             if for_restart and link.starts >= self.max_starts:
                 return False
             if link.state in ("starting", "waiting"):
+                link._left = False  # the person's own decision ends a reopened window too
                 self._close(link)
             return True
 

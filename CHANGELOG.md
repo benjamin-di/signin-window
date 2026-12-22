@@ -1,5 +1,23 @@
 # Changelog
 
+## [1.1.0] - 2026-12-23
+
+### Added
+
+- `keep_reopened=True` for `LoginClient.close()` and `LocalBackend.close()`, together with `cancel_only=True`: cancel a window unless it signed in before and was reopened. The relay uses it when its host stops. An older login service ignores it and cancels the window, as before.
+
+### Fixed
+
+- A window reopened for another confirmation (`Window.reopen()`) is no longer cancelled when its relay stops or when nobody follows it. It signed in before, so its runner can still hand over what it has; the reopening's own deadline ends it. 1.0.0 cancelled it, and the runner's work was lost.
+- A try the login service refuses as busy no longer uses up one of a link's `max_starts` windows. Before, four refusals made the link unusable, and the person needed a new one even once the slot was free.
+- `LoginClient.start()` reports busy only for the login service's own answer. A 503 from a proxy in between, which may hide a window that did open, is now a failure and counts.
+- `run_child(kept=True)`: a child that ended before its `saving` was acknowledged is judged by its messages and exit code. Before, a sign-in it had completed could be reported as failed on a busy machine.
+
+### Upgrade
+
+- Action required: None.
+- Rollback: compatible with `v1.0.0` once no caller passes `keep_reopened=`.
+
 ## [1.0.0] - 2026-12-22
 
 _Version policy: first stable release. Nothing documented breaks since 0.21.0; the major version marks the start of semantic versioning._

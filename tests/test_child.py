@@ -142,6 +142,37 @@ def test_a_kept_child_closes_control_before_publication_and_never_transfers_a_se
     assert w._outcome == ("connected", None)
 
 
+@pytest.mark.parametrize("exit_code", [0, 1])
+def test_a_kept_child_that_ended_before_its_acknowledgement_is_judged_by_how_it_ended(tmp_path, monkeypatch, exit_code):
+    argv = child(
+        tmp_path,
+        f"""
+        import json, sys
+        print({PREFIX!r} + json.dumps({{"state": "saving"}}), flush=True)
+        print({PREFIX!r} + json.dumps({{"state": "connected"}}), flush=True)
+        sys.exit({exit_code})
+    """,
+    )
+    w = window()
+    readline = asyncio.StreamReader.readline
+
+    async def late(reader):  # a busy parent: by the time it reads a line, the child and its pipe are gone
+        line = await readline(reader)
+        while running(w.procs[0].pid):
+            await asyncio.sleep(0.01)
+        await asyncio.sleep(0.05)
+        return line
+
+    monkeypatch.setattr(asyncio.StreamReader, "readline", late)
+    if exit_code:
+        with pytest.raises(WindowFailed):
+            asyncio.run(run_child(w, argv, kept=True))
+        assert w._outcome is None
+    else:
+        assert asyncio.run(run_child(w, argv, kept=True)) == {}
+        assert w._outcome == ("connected", None)
+
+
 @pytest.mark.parametrize("exit_code, state", [(1, "connected"), (0, "waiting"), (0, "signed_in")])
 def test_a_kept_child_requires_explicit_completion_and_successful_exit(tmp_path, exit_code, state):
     argv = child(

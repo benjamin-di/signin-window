@@ -116,8 +116,9 @@ async def run_child(
                     if window.state != "saving" or window.cancelled.is_set():
                         raise WindowFailed("saving_not_acknowledged")
                     assert process.stdin is not None
-                    process.stdin.write(SAVING_ACK.encode())
-                    await process.stdin.drain()
+                    with contextlib.suppress(ConnectionError):  # it ended already: how it ended decides
+                        process.stdin.write(SAVING_ACK.encode())
+                        await process.stdin.drain()
             elif state == "connected" and kept:
                 connected = True
             elif state == "failed":
