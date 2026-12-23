@@ -1,5 +1,16 @@
 # Changelog
 
+## [1.2.0] - 2026-12-23
+
+### Changed
+
+- `OAuthManager.access_token()` restores `status="connected"` without advancing `generation` and raises `OAuthError("oauth_provider_unreachable")` when `refresh_token()` fails with a pre-dispatch `httpx2.ConnectError` or `httpx2.ConnectTimeout` before request bytes leave the client. All post-dispatch failures (write/read timeouts, protocol errors, HTTP errors, post-refresh validation errors, and process crashes) continue to fail closed to `status="uncertain"`.
+
+### Upgrade
+
+- Action required: None.
+- Rollback: compatible with `v1.1.0` (callers that only catch `OAuthError` continue to work unchanged).
+
 ## [1.1.0] - 2026-12-23
 
 ### Added

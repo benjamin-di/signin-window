@@ -85,6 +85,9 @@ class Provider:
         self.header_changes = {}
         self.proof_owner = None
         self.fail_refresh = False
+        self.refresh_connect_error = None
+        self.refresh_failure = None
+        self.jwks_error = None
         self.crash_refresh = False
         self.revoke_failure = False
         self.refresh_entered = None
@@ -139,6 +142,8 @@ class Provider:
                 },
             )
         if str(request.url) == ISSUER + "/jwks":
+            if self.jwks_error is not None:
+                raise self.jwks_error
             return httpx2.Response(200, json={"keys": [self.jwk]})
         if str(request.url) == RESOURCE:
             token = request.headers["authorization"].removeprefix("Bearer ")
@@ -184,6 +189,8 @@ class Provider:
             assert create_s256_code_challenge(values["code_verifier"]) == flow["challenge"]
             return httpx2.Response(200, json=self.tokens(flow["subject"], flow["nonce"]))
         assert values["grant_type"] == "refresh_token"
+        if self.refresh_connect_error is not None:
+            raise self.refresh_connect_error
         with self.refreshes.get_lock():
             self.refreshes.value += 1
             count = self.refreshes.value
@@ -192,6 +199,10 @@ class Provider:
             assert self.refresh_release.wait(5)
         if self.crash_refresh:
             os._exit(7)
+        if self.refresh_failure is not None:
+            if isinstance(self.refresh_failure, Exception):
+                raise self.refresh_failure
+            return self.refresh_failure
         if self.fail_refresh:
             raise httpx2.ReadTimeout("private rotated refresh outcome")
         if count > 1:
@@ -1344,3 +1355,72 @@ def test_default_http_client_configures_pooling_limits_and_security_options(conf
         assert pool._keepalive_expiry == 45.0
     finally:
         client.close()
+
+
+@pytest.mark.parametrize(
+    "exc_cls",
+    [httpx2.ConnectError, httpx2.ConnectTimeout],
+)
+def test_refresh_connect_failure_preserves_grant_and_recovers(manager, provider, config, tmp_path, exc_cls):
+    provider.expires = 60
+    connected(manager, provider, "user-a")
+    assert manager.connected("user-a") is True and manager.revision("user-a") == "1"
+
+    provider.expires = 900
+    provider.refresh_connect_error = exc_cls("synthetic provider unreachable")
+    with pytest.raises(OAuthError, match=r"^oauth_provider_unreachable$") as exc_info:
+        manager.access_token("user-a", 400)
+    assert exc_info.value.code == "oauth_provider_unreachable"
+    assert manager.connected("user-a") is True
+    assert manager.revision("user-a") == "1"
+    assert OAuthManager(config, tmp_path).connected("user-a") is True
+    assert not manager._refreshing
+    assert provider.refreshes.value == 0
+
+    provider.refresh_connect_error = None
+    token = manager.access_token("user-a", 400)
+    claims = jwt.decode(token, provider.key.public_key(), algorithms=["RS256"], audience=RESOURCE)
+    assert claims["sub"] == "subject-user-a"
+    assert manager.connected("user-a") is True
+    assert manager.revision("user-a") == "1"
+    assert provider.refreshes.value == 1
+    assert manager._grant(manager._account("user-a"))["token"]["refresh_token"] == (
+        "rotated-synthetic-refresh-subject-user-a"
+    )
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        httpx2.ReadTimeout("synthetic read timeout"),
+        httpx2.RemoteProtocolError("synthetic protocol error"),
+        httpx2.WriteTimeout("synthetic write timeout"),
+        httpx2.WriteError("synthetic write error"),
+        httpx2.Response(500, json={"error": "server_error"}),
+        httpx2.Response(503, text="service unavailable"),
+    ],
+)
+def test_refresh_post_dispatch_failure_still_fails_closed(manager, provider, failure):
+    provider.expires = 60
+    connected(manager, provider, "user-a")
+    provider.refresh_failure = failure
+    with pytest.raises(OAuthError, match=r"^oauth_reconnect_required$"):
+        manager.access_token("user-a", 400)
+    assert manager.connected("user-a") is False
+    assert manager.revision("user-a") == "2"
+    with pytest.raises(OAuthError, match=r"^oauth_reconnect_required$"):
+        manager.access_token("user-a", 0)
+    assert provider.refreshes.value == 1
+
+
+def test_connect_error_during_post_refresh_validation_fails_closed(manager, provider):
+    provider.expires = 60
+    connected(manager, provider, "user-a")
+    provider.expires = 900
+    manager._keys_cache.clear()
+    provider.jwks_error = httpx2.ConnectError("synthetic jwks unreachable")
+    with pytest.raises(OAuthError, match=r"^oauth_reconnect_required$"):
+        manager.access_token("user-a", 400)
+    assert manager.connected("user-a") is False
+    assert manager.revision("user-a") == "2"
+    assert provider.refreshes.value == 1

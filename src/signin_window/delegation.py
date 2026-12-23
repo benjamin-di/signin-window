@@ -69,10 +69,15 @@ class OAuthError(Exception):
                 "oauth_connection_invalid",
                 "oauth_busy",
                 "oauth_configuration_invalid",
+                "oauth_provider_unreachable",
             }
             else "oauth_reconnect_required"
         )
         self.code = str(self)
+
+
+class _PreDispatchConnectError(Exception):
+    """Internal marker for a refresh connect failure proven pre-dispatch."""
 
 
 def _url(value):
@@ -1013,17 +1018,26 @@ class OAuthManager:
                 account["status"] = "uncertain"
                 self._save(account, grant)
                 try:
-                    with self._client() as client:
-                        token = client.refresh_token(
-                            metadata["token_endpoint"],
-                            refresh_token=grant["token"]["refresh_token"],
-                            resource=self.config.resource,
-                        )
+                    try:
+                        with self._client() as client:
+                            token = client.refresh_token(
+                                metadata["token_endpoint"],
+                                refresh_token=grant["token"]["refresh_token"],
+                                resource=self.config.resource,
+                            )
+                    except (httpx2.ConnectError, httpx2.ConnectTimeout):
+                        # Connection failed before HTTP request bytes were transmitted,
+                        # so a one-time rotating refresh token cannot have been consumed.
+                        account["status"] = "connected"
+                        self._save(account, grant)
+                        raise _PreDispatchConnectError from None
                     new = self._validate(token, metadata, grant["nonce"], subject=account["subject"])
                     # Persist the validated rotated grant BEFORE checking caller-specific minimum_ttl,
                     # so a caller requesting a longer lifetime does not discard a valid rotation.
                     account["status"] = "connected"
                     self._save(account, new)
+                except _PreDispatchConnectError:
+                    raise OAuthError("oauth_provider_unreachable") from None
                 except BaseException:
                     account["status"] = "uncertain"
                     account["generation"] = str(int(account["generation"]) + 1)

@@ -968,8 +968,12 @@ client, resource, generation and status.
 `connected(owner)` and `revision(owner)` are nonblocking committed-state reads.
 Run blocking OAuth operations in a worker thread. `access_token(owner,
 minimum_ttl=0)` refreshes under a per-owner process lock. It commits uncertainty
-before sending a one-use refresh; a timeout, crash or failed rotated-token write
-never reuses the old token. An uncertain refresh requires reconnect and bumps the
+before sending a one-use refresh; a pre-dispatch connection failure
+(`ConnectError` or `ConnectTimeout` before request bytes leave the client)
+restores `connected` without advancing the generation and raises
+`OAuthError("oauth_provider_unreachable")`, whereas any post-dispatch write/read
+timeout, protocol or HTTP error, crash, or failed rotated-token write never
+reuses the old token. An uncertain refresh requires reconnect and bumps the
 generation when failure is observed. A successful refresh preserves it. Callers
 must capture `revision` before work and recheck it before publishing a late
 result; connection and application pause/access policy must also remain valid.
