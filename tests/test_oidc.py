@@ -355,7 +355,7 @@ def test_an_older_provider_session_signs_in_but_is_not_a_fresh_confirmation(syst
     assert identity["auth_time"] == provider.tamper["auth_time"] and identity["reauthenticated_at"] is None
 
 
-@pytest.mark.parametrize("authenticated", [None, True, int(time.time()) + 3600])
+@pytest.mark.parametrize("authenticated", [None, True, pytest.param(int(time.time()) + 3600, id="future")])
 def test_an_unverifiable_auth_time_is_never_a_fresh_confirmation(system, authenticated):
     _, provider, client = system
     provider.tamper = {"auth_time": authenticated}

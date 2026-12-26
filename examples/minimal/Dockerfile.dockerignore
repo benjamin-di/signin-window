@@ -1,0 +1,14 @@
+*
+!examples/
+!examples/demo/
+!examples/demo/app.py
+!examples/demo/*.html
+!examples/minimal/
+!examples/minimal/login_service.py
+!src/
+!src/**
+!pyproject.toml
+!README.md
+!LICENSE
+**/__pycache__
+**/*.pyc

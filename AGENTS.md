@@ -44,5 +44,5 @@ Documentation-only changes need `git diff --check` and link checks.
   state, a page or a log line.
 - `static/paste.js` is noVNC-version-sensitive (it imports `app/ui.js` and the keysym tables): test it against the
   noVNC release the README names.
-- The public API is what `README.md` documents, and follows semantic versioning: applications pin `>=1,<2`. Only a
+- The public API is documented in `README.md` and `docs/reference.md`, and follows semantic versioning: applications pin `>=1,<2`. Only a
   major version may break it; say how in the release notes.

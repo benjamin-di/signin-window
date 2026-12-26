@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.2.1] - 2026-12-26
+
+### Changed
+
+- Try human sign-in locally with a fictional train ticket, a real Chromium viewer and Docker Compose. Includes desktop and phone screenshots and a short walkthrough.
+- Find the API contract in the linked reference, with updated integration guides, prerequisites and security guidance. Examples that need unpublished dependencies are marked as prototypes.
+
+### Upgrade
+
+- Action required: None.
+- Rollback: compatible with v1.2.0.
+
 ## [1.2.0] - 2026-12-23
 
 ### Changed

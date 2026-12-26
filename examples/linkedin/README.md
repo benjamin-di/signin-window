@@ -1,70 +1,50 @@
 # LinkedIn presentation adapter prototype
 
-This optional Linux example hosts an expiring sign-in page around
-`linkedin-mcp-server`'s manual login. It requires the prepared upstream hooks;
-it does not add `signin-window` to that project's dependencies. The CLI requires
-`--synthetic` and never offers a live-account launch.
+> **Reference architecture prototype (not standalone runnable).** This directory illustrates how a Linux host can wrap
+> `linkedin-mcp-server`'s manual login behind an expiring `signin-window` link, but it depends on unpublished
+> upstream hooks that are not present in stock releases of `linkedin-mcp-server`.
+>
+> To run a complete, self-contained synthetic sign-in flow locally right now, use
+> [`../demo/README.md`](../demo/README.md).
 
-The library owns the authenticated link, noVNC, loopback VNC and page lifecycle.
-LinkedIn owns browser launch and proxy settings, Openbox, its profile claim and
-lease, profile rotation, manual-login detection, portable cookie export, source
-generation, restoration and browser shutdown. The adapter borrows the host's
-dedicated X display and never closes it. A child process isolates configuration
-and cancellation from the host's event loop. Session cookies stay in upstream's
-normal files; only public progress crosses the child pipe.
+## What this prototype demonstrates
 
-The child calls `begin_saving()` from upstream's saving callback. The parent
-acknowledges only after moving the window to saving, which refuses new viewers
-and gates both directions of an existing stream. Closing the page then leaves
-publication running. Success requires the upstream result, confirmed shutdown,
-the source state and cookie file, a `connected` record, and exit 0. Cancellation
-before saving gives upstream 45 seconds to restore its previous session.
+The files here—[`app.py`](app.py), [`worker.py`](worker.py), [`synthetic.py`](synthetic.py) and
+[`test_acceptance.py`](test_acceptance.py)—sketch a child-process presentation adapter on a borrowed X display:
 
-## Run the acceptance
+- **Clear ownership split:** `signin-window` owns the authenticated link, noVNC viewer, loopback VNC server and page
+  lifecycle (`Windows(..., display=display)` + `LocalBackend` + `Relay`). The upstream application owns browser
+  launch, Openbox, profile claim and lease, manual-login detection, portable cookie export, source state,
+  restoration and browser shutdown.
+- **Child-process isolation:** [`app.py`](app.py) runs [`worker.py`](worker.py) via
+  `signin_window.child.run_child(..., kept=True, stop_seconds=45)` with a filtered child environment and private
+  config file. Session cookies stay in the application's own profile files; only public progress events cross the
+  child pipe.
+- **Saving barrier and cancellation:** [`worker.py`](worker.py) calls `begin_saving()` when upstream enters its
+  saving phase. The parent moves the window to `saving` before acknowledging, which refuses new viewers and gates
+  both directions of any open viewer stream so closing the page leaves publication running. Success requires
+  confirmed browser shutdown, source state, the portable cookie file, a `connected` event and exit code `0`.
+  Cancellation before saving gives upstream up to 45 seconds to restore its previous session.
+- **Scoped link creation:** `POST /link` requires a bearer token (at least 32 characters) and targets only the single
+  configured profile; callers cannot supply a profile path. The CLI requires `--synthetic` and never launches against
+  a live account.
 
-Use Python 3.13, `uv`, Git, Xvfb, x11vnc, Openbox, Chromium's Linux libraries, and
-the checksum-verified noVNC 1.6.0 assets. From the library source:
+## Unpublished upstream hooks required
 
-```sh
-NOVNC_DIR=/path/to/noVNC-1.6.0 bash publish/proposals/linkedin/verify.sh
-```
+This code is not directly runnable against published `linkedin-mcp-server` releases because [`app.py`](app.py) and
+[`worker.py`](worker.py) rely on upstream hooks that have not been released—specifically `viewer_factory` and
+`observer` callbacks on `interactive_login(...)` along with profile-claim and session-state helpers
+(`ensure_profile_claim`, `load_source_state`, `portable_cookie_path`). The prototype does not add `signin-window` to
+the upstream package's dependencies.
 
-The verifier fetches a pinned upstream commit into a temporary checkout, applies
-the small hook patch, installs its locked environment, then runs unit checks and
-the real-browser acceptance. Browser installation uses a private temporary cache
-with garbage collection disabled. `LINKEDIN_TEST_CHROME` may name an already
-installed browser; `SIGNIN_XVFB` and `SIGNIN_X11VNC` override the fixture binaries.
-All created profiles are temporary and synthetic.
+## Limits and scope
 
-For manual inspection, use that environment with a dedicated existing display:
+- **Synthetic boundary only:** [`test_acceptance.py`](test_acceptance.py) exercises the adapter boundary on Linux
+  against a local synthetic provider (reload with lease contention, page close while saving, cancellation with
+  restoration and export failure). It does not prove live LinkedIn authentication, cross-platform fingerprint
+  equivalence, production proxy routing or mobile usability.
+- **Dedicated borrowed display:** Because the viewer exposes the whole borrowed X display (`display=...`), the host
+  must dedicate that display to login.
 
-```sh
-python examples/linkedin/app.py --synthetic --display :99 \
-  --profile /tmp/synthetic-linkedin/auth/profile \
-  --token-file /path/to/private-token-file --novnc-dir /path/to/noVNC-1.6.0
-```
-
-The token file must contain at least 32 random characters. `POST /link` on
-`http://127.0.0.1:8766` requires `Authorization: Bearer <token>` and returns the
-expiring page address. Only one configured account/profile can be selected;
-requests cannot supply a profile path. Open the page, choose Connect, and use
-the synthetic sign-in button through the viewer. Existing MCP tools are untouched.
-
-## Scope of the evidence
-
-Four acceptance cases drive actual Chromium through noVNC: reload and successful
-publication with lease contention, closing the page while saving, cancellation
-with restoration of an existing generation, and export failure without success.
-The synthetic provider fulfills the sign-in/feed documents and aborts every other
-context request. Native browser launch and upstream session mechanics stay real.
-
-This proves the adapter boundary on Linux amd64, not live LinkedIn authentication,
-fingerprint equivalence across platforms, production proxy routing, or mobile
-usability. No browser identity or launch configuration changes are proposed.
-The viewer controls the whole X display, so the host must dedicate it to login.
-The existing upstream Docker viewer remains useful without this adapter; hosted
-applications benefit from expiring links, reconnection and shared lifecycle code.
-Upstream issues #1385/#1403 cover paste and browser confinement separately.
-
-The prepared review bundle at `publish/proposals/linkedin/` is kept only in the
-source repository and is excluded from the public library export.
+See [the API reference](../../docs/reference.md#the-login-service) for `Windows(display=...)` and child-process runner details, and
+[`../../PERMISSIONS.md`](../../PERMISSIONS.md) for the ownership model.

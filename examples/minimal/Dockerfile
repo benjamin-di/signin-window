@@ -2,7 +2,7 @@
 # The login service of examples/minimal: a virtual display (Xvfb), a remote-desktop server on loopback (x11vnc),
 # noVNC's viewer files and Playwright's Chromium. Build from the repository root:
 #   docker build -f examples/minimal/Dockerfile -t signin-example-login .
-FROM python:3.12-slim-trixie
+FROM python:3.12-slim-trixie AS display
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -27,6 +27,23 @@ RUN curl --fail --silent --show-error --location \
       "noVNC-${NOVNC_VERSION}/vnc.html" \
  && rm /tmp/novnc.tar.gz
 
+# The local demo installs this checkout, including its browser policy.
+FROM display AS demo
+WORKDIR /app
+COPY pyproject.toml README.md LICENSE ./
+COPY src/ src/
+RUN pip install --no-cache-dir . uvicorn==0.54.0 playwright==1.64.1 \
+ && playwright install --with-deps chromium \
+ && python -m signin_window.browser install-policy \
+ && rm -rf /var/lib/apt/lists/* \
+ && useradd --uid 1000 --home-dir /home/login --shell /usr/sbin/nologin login \
+ && install -d -o 1000 -g 1000 -m 0700 /home/login
+COPY examples/demo/app.py examples/demo/*.html ./
+USER 1000
+ENTRYPOINT ["dumb-init", "--"]
+CMD ["uvicorn", "app:make_app", "--factory", "--host", "0.0.0.0", "--port", "8765", "--no-access-log", "--log-level", "warning"]
+
+FROM display AS login
 # The managed Chromium policy (signin_window.browser.POLICY): no offers to save passwords, no local files, downloads
 # or Chromium's own pages in a sign-in window.
 RUN pip install --no-cache-dir signin-window uvicorn playwright \

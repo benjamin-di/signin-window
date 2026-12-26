@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Daybreak · Guest sign-in</title>
+<style>
+body{margin:0;min-height:100vh;display:grid;place-items:center;background:#e4efed;color:#123b3e;font:20px/1.45 system-ui,sans-serif}
+main{width:min(450px,92vw);border-radius:26px;overflow:hidden;background:#fff;box-shadow:0 22px 55px #1345411a}
+svg{display:block;width:100%}
+section{padding:28px 32px 32px}
+h1{font-size:34px;letter-spacing:-1.2px;margin:0}
+p{margin:7px 0 24px;color:#476064}
+button{font:inherit;font-weight:bold;color:white;background:#09685e;border:0;border-radius:12px;padding:16px;width:100%;cursor:pointer}
+button:hover{background:#064940}
+small{display:block;font-size:16px;text-align:center;margin-top:17px;color:#486262}
+</style>
+<main>
+<svg viewBox="0 0 450 180" aria-hidden="true">
+ <rect width="450" height="180" fill="#ffdeb0"/>
+ <circle cx="317" cy="86" r="55" fill="#ff8759"/>
+ <path d="M0 112 Q90 30 205 110 T450 76 V180 H0" fill="#7eb3a4"/>
+ <path d="M0 145 Q128 80 240 135 T450 103 V180 H0" fill="#237c73"/>
+ <path d="M0 120 Q95 102 226 155 T450 136 V180 H0" fill="#103f46"/>
+ <text x="30" y="51" font-size="29" fill="#103f46" font-weight="800" letter-spacing="-1">Daybreak</text>
+</svg>
+<section>
+<h1>Welcome aboard</h1>
+<p>Sign in to share your ticket with the local demo.</p>
+<form method="post" action="/confirm"><button autofocus>Sign in as a guest →</button></form>
+<small>Fictional account · No password needed</small>
+</section>
+</main>
+</html>

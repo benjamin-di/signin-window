@@ -104,6 +104,6 @@ The application reconciles its accepted artifact and reports interruption or
 uncertainty honestly. Native profile journals and provider snapshot formats stay
 with the application rather than becoming a universal library credential store.
 
-See the [public APIs](README.md#authenticated-sign-in-attempts),
-[OIDC integration](README.md#optional-browser-identity) and
+See the [public APIs](docs/reference.md#authenticated-sign-in-attempts),
+[OIDC integration](docs/reference.md#optional-browser-identity) and
 [remaining work](ROADMAP.md).

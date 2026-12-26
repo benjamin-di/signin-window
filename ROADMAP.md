@@ -1,89 +1,64 @@
 # signin-window roadmap
 
-Keep the package public, provider-neutral and useful with an application's
-existing authentication. Prioritize reliable completion and recovery in real
-consumers. [Permissions and ownership](PERMISSIONS.md) defines the boundary;
-the library is not an account directory, agent authorization service or provider
-credential broker.
+`signin-window` aims to stay public, provider-neutral and composable with an application's existing authentication,
+prioritizing reliable human sign-in completion, safe recovery and clear trust boundaries.
+[PERMISSIONS.md](PERMISSIONS.md) defines the ownership split: this library is not an account directory, an agent
+authorization service or a provider credential broker.
 
-## Available in 0.4.7
+## Current capabilities
 
-- Human windows and authenticated relay hooks, with private owner/requester/
-  target context and exact-origin mutations/viewer access.
-- Reload/reconnect presentation, explicit cancellation and bounded application
-  lifespans that clean up expired attempts without page polling. Saving may
-  finish after the viewer closes; an unavailable process is not resumable.
-- Optional standard OIDC browser identity, public-client PKCE, fresh-authentication
-  evidence and short-lived opaque server-side sessions. Core human APIs remain
-  independent of this extra and of optional automation.
-- Kept backends that publish privately and return completion metadata; existing
-  remote one-time result transfer remains a separate contract.
-- Warm-first session helpers, durable attempt accounting, ordered profile
-  leases, origin-bound credential delivery and explicitly configured optional
-  credential/planner adapters. Applications retain their state formats, provider
-  identity, entitlement, holds, publication and maintenance policy.
-- noVNC paste/input and native browser-policy checks using synthetic fixtures.
+- **Human sign-in windows and relay:** Virtual displays (`Xvfb` + loopback VNC) or borrowed single-slot displays,
+  noVNC live viewing with desktop paste and mobile keyboard/touch controls, host confinement, browser hardening,
+  remote one-time HTTP hand-over (`LoginClient`) and embedded/kept-session integration (`LocalBackend` and
+  child-process runners).
+- **Lifecycle, reload and recovery primitives:** Bounded window lifespans without page polling, reload/reconnect
+  presentation (`PageText(reconnect=True)`), explicit cancellation, a `saving` state that revokes viewer control
+  while publication finishes, bounded `reopen` for multi-step flows, fenced link lifecycle helpers (`reserve`,
+  `replace`, `drain_and_purge`, `snapshot`) and `on_window_release` cleanup callbacks.
+- **Authenticated attempts and optional identity extras:** Host-supplied `Relay(authorize=...)` with private
+  `AttemptContext` and exact-`Origin` enforcement, plus optional `signin-window[oidc]` (standard OIDC + PKCE,
+  short-lived opaque server-side browser sessions and back-channel logout) and `signin-window[delegation]`
+  (consented OAuth grant storage with owner proof). Core human window and relay APIs remain independent of both
+  extras.
+- **Session maintenance and optional bounded automation:** Reusable warm-first session accounting, atomic private
+  state I/O, ordered session/attempt/profile leases (`signin_window.state`, `signin_window.leases`) and explicitly
+  configured optional challenge/sign-in mechanics (`signin-window[automation]`, `signin-window[chromium]`) kept
+  strictly isolated from human window/relay modules.
 
-These are library capabilities, not a claim that any consuming deployment has
-been upgraded or accepted. Consumer versions, accounts, runtime paths, grants
-and deployment receipts belong to their own repositories.
+These are library capabilities documented in [the API reference](docs/reference.md), not a claim about any specific third-party
+site or deployment. Consuming applications own provider identity verification, entitlement checks, publication
+formats and deployment acceptance.
 
-## Remaining work, in order
+## Durable goals
 
-1. **Finish consumer adoption.** Each consumer must qualify its installed package
-   and actual browser/native adapter, not only a source import. Document its
-   account-use versus management policy, credential custodian, group/API grant
-   boundaries and supported disconnect/recovery behavior. Coordinate frontend,
-   reader and credential-writer upgrades; preserve current state and revocations.
-   Prove that reviewed first initialization is distinct from missing adopted
-   controls or a replaced state directory. Hosted startup and maintenance must
-   fail closed on lost authority; retain working standalone contracts.
-2. **Accept recovery at the application boundary.** Exercise reload, cancellation,
-   wrong account, viewer closure while saving, publication failure, stale epoch,
-   reader/writer isolation and restart. A native profile must be closed and
-   independently verified before publication. Application-owned journals must
-   preserve accepted generations, accounting and later disconnects. Qualify
-   complete-state restore on disposable copies and select a compatible runtime
-   rollback; an older credential-readable image may ignore disconnects. When
-   current authority is unavailable, remain stopped pending explicit recovery.
-   Extract more library code only if multiple consumers prove the same small
-   contract; these requirements do not add a generic control database or ledger.
-3. **Qualify deployed behavior and publish accurate guidance.** Verify real
-   ingress/session isolation and the relevant native provider flow. Separate
-   pre-exposure source/runtime qualification from real browser acceptance after
-   the configured callback origin is reachable. Complete one consumer's normal
-   path before expanding, without alternate callbacks or authorization bypasses.
-   Keep human MFA/passkey steps distinct from synthetic acceptance. Publish
-   mirrors through their normal reviewed export/release process; documentation
-   publication alone needs no compatible consumer runtime upgrade. Never include
-   account or deployment facts in reusable docs or fixtures.
-4. **Keep remote transfer small.** A lost reply is repeated to the receipt that
-   took the session, for 30 seconds. That is not a transactional transfer: a
-   server that crashes after receiving a session, before storing it, needs a new
-   sign-in. Kept backends do not hand a session over at all.
-
-Completion requires consumer acceptance, not a new framework or a larger API.
-Use existing source gates, synthetic browser harnesses and release tooling;
-do not add an observability service or workflow engine for this roadmap.
+1. **Reliable recovery at the application boundary.** Keep lifecycle, fencing and clean-shutdown contracts small and
+   predictable so applications can preserve previously accepted sessions across reload, cancellation, wrong-account
+   sign-in, publication failure, stale generations and process restart—without turning the library into a generic
+   state database.
+2. **Keep remote hand-over small and honest.** Remote one-time session transfer repeats a lost reply to the same
+   receipt for 30 seconds; it is not a transactional queue, and a server that crashes after taking a session before
+   storing it requires a new sign-in. Embedded/kept backends avoid transferring session payloads over HTTP
+   altogether.
+3. **Clear, runnable synthetic examples.** Maintain self-contained synthetic examples (starting with
+   [`examples/demo/README.md`](examples/demo/README.md)) and honest integration guidance without coupling the core
+   library to specific third-party providers.
+4. **Desktop and mobile viewer ergonomics.** Continue improving noVNC paste, touch and keyboard transport across
+   desktop and mobile browsers while keeping pasted input out of logs and persistent storage.
+5. **Extract only proven shared primitives.** Add new library helpers only when multiple real integrations prove the
+   same small, provider-neutral contract.
 
 ## Password managers and passkeys
 
-A person's own native browser can use its normal supported password manager and
-passkeys. A remote browser does not gain access to the person's local extension
-or authenticator. Cross-device passkey proximity requirements are not solved by
-displaying a distant server's QR code. Document supported alternatives honestly
-and keep password/code paste out of logs and persistent storage.
+A person's native browser can use its local password manager and passkeys. A remote browser running on a server does
+not have access to the person's local browser extension or authenticator, and cross-device passkey proximity checks
+are not solved by displaying a distant server's QR code. Applications should document supported sign-in methods
+honestly and keep password/code paste out of logs and persistent storage.
 
-Existing optional 1Password maintenance adapters remain explicitly configured,
-read-only and origin-bound. A failed lookup must not fall back to another
-identity. Password/TOTP delivery is not evidence of passkey support. Consider
-user-approved autofill only after a real consumer qualifies the supported
-integration's approval, denial, timeout and independent verification; it is not
-a prerequisite for current adoption.
+Optional credential helpers remain explicitly configured, read-only and origin-bound, with no fallback to another
+identity. Password or TOTP delivery is not passkey support.
 
-## Deferred
+## Out of scope
 
-Custom WebAuthn bridges, passkey export, production virtual authenticators,
-unlocked personal-vault extensions, new browser backends, a universal
-authentication/status framework and additional login/CAPTCHA automation remain
-outside this work. Reconsider them only for a demonstrated consumer problem.
+Custom WebAuthn bridges, passkey export, production virtual authenticators, unlocked personal-vault browser
+extensions, a universal account directory or workflow/observability engine, and implicit login or CAPTCHA automation
+remain outside the scope of this library.

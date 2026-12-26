@@ -20,31 +20,49 @@ jobs:
       fail-fast: false
       matrix:
         python: ['3.11', '3.12', '3.13']
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
       - uses: astral-sh/setup-uv@11f9893b081a58869d3b5fccaea48c9e9e46f990 # v8.3.2
         with:
           python-version: ${{ matrix.python }}
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
       - run: make check
 
-  # The paste add-on in a real browser.
+  # Only the touch tests exercise both browser engines.
   browser:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - shard: paste-touch-and-page
+            browsers: chromium webkit
+            tests: tests/test_paste_dom.py tests/test_paste_touch.py tests/test_page_dom.py
+          - shard: mobile
+            browsers: chromium
+            tests: tests/test_mobile_dom.py
+          - shard: flows-and-identity
+            browsers: chromium
+            tests: tests/test_hcaptcha_browser.py tests/test_step_up_browser.py tests/test_identity_dom.py
     steps:
       - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
       - uses: astral-sh/setup-uv@11f9893b081a58869d3b5fccaea48c9e9e46f990 # v8.3.2
+        with:
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
       - run: uv sync --locked --group browser
-      - run: uv run --frozen playwright install --with-deps --only-shell chromium webkit
-      - run: uv run --frozen pytest tests/test_paste_dom.py tests/test_mobile_dom.py tests/test_paste_touch.py tests/test_page_dom.py tests/test_hcaptcha_browser.py tests/test_step_up_browser.py tests/test_identity_dom.py
+      - run: uv run --frozen --group browser playwright install --with-deps --only-shell ${{ matrix.browsers }}
+      - run: uv run --frozen --group browser pytest -n 2 --dist worksteal ${{ matrix.tests }}
 
   # A link, its live view, paste and a hand-over, with Xvfb, x11vnc, noVNC and a real Chromium (scripts/e2e.py), then
   # the locked-down browser (scripts/browser_check.py), on Debian trixie: the base a login service image normally
   # uses (Ubuntu 24.04's x11vnc injects no input on Xvfb).
   e2e:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     container: python:3.12-slim-trixie
     timeout-minutes: 15
     env:
@@ -67,6 +85,7 @@ jobs:
           uv run --frozen playwright install --with-deps chromium
           uv run --frozen patchright install chromium
           uv run --frozen pytest tests/test_automation_browser.py
+      - run: NOVNC_DIR=/tmp/novnc uv run --frozen --group browser pytest examples/demo/test_demo.py
       - run: E2E_SHOTS=/tmp/e2e-shots NOVNC_DIR=/tmp/novnc timeout 600 uv run --frozen python scripts/e2e.py
       - run: |
           uv run --frozen python -m signin_window.browser install-policy

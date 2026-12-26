@@ -1,83 +1,52 @@
 # Amazon remote human sign-in prototype
 
-This example composes upstream `amazon-orders-mcp` tools with an expiring human
-sign-in link. It uses `PlaywrightBrowserLogin` for browser selection and login,
-`AmazonSession.import_cookies` for independent verification and atomic publication,
-and `SavedSession.sign_in_with` for the site's tool lock. signin-window supplies
-the display/viewer and lifetime. The application retains its session; no cookie
-payload crosses an HTTP result endpoint.
+> **Reference architecture prototype (not standalone runnable).** This directory illustrates how an MCP server can
+> compose `signin-window` with `amazon-orders` and `amazon-orders-mcp`, but it depends on unpublished upstream hooks
+> that are not present in stock releases of those packages.
+>
+> To run a complete, self-contained synthetic sign-in flow locally right now, use
+> [`../demo/README.md`](../demo/README.md).
 
-The default provider is entirely synthetic and listens on loopback. The browser
-route allowlist refuses external origins in synthetic mode. No account, password,
-OTP or real provider page is used. The only action is a local form button.
+## What this prototype demonstrates
 
-## Source requirements
+The files here—[`app.py`](app.py), [`adapter.py`](adapter.py), [`synthetic.py`](synthetic.py) and
+[`test_acceptance.py`](test_acceptance.py)—sketch an embedded, kept-session integration:
 
-This prototype needs three proposed upstream extension points, not yet released:
+- **Kept session boundary:** `signin-window` supplies only the interactive display (`Windows`), expiring link and
+  noVNC viewer (`LocalBackend` + `Relay`). The application retains its own cookie jar and publication logic; no
+  cookie payload crosses an HTTP result endpoint.
+- **Isolated browser environment and host confinement:** [`adapter.py`](adapter.py) passes a minimal child
+  environment via `window.env(...)` (never mutating the host process's `DISPLAY`), applies browser hardening
+  (`LAUNCH_ARGS`, `harden_sync`) and restricts requests to allowed hosts via Playwright routing.
+- **Explicit lifecycle and generation fencing:** The runner calls `window.waiting(host)` once the sign-in page is
+  ready, `window.saving()` before verification and publication (closing viewer control while publication finishes)
+  and `window.finish("connected")` only after the candidate session is accepted. A per-site generation counter
+  rejects superseded attempts so an older window cannot overwrite a newer session.
+- **Credential hygiene:** [`app.py`](app.py) refuses stored credentials in config and refuses `AMAZON_*` environment
+  overrides, keeping human sign-in separate from automated credential configuration.
+- **Loopback synthetic provider:** [`synthetic.py`](synthetic.py) serves a local sign-in flow on loopback with no
+  real account, password, OTP or external network traffic.
+
+## Unpublished upstream hooks required
+
+This code is not directly runnable against published `amazon-orders` / `amazon-orders-mcp` releases because it calls
+three upstream extension points that have not been released:
 
 1. `PlaywrightBrowserLogin.launch_env()` and launcher environment forwarding.
 2. `AmazonSession.import_cookies()` with isolated verification before saving.
 3. `SavedSession.sign_in_with(callback, site)` for application-owned sign-in.
 
-Install the prepared source trees together in a separate environment, from a
-directory containing `amazon-orders/`, `amazon-orders-mcp/` and `signin-window/`:
+The example never imports private upstream internals, and the upstream packages would acquire no `signin-window`
+dependency.
 
-```sh
-uv venv prototype-venv
-uv pip install --python prototype-venv/bin/python ./amazon-orders ./amazon-orders-mcp ./signin-window \
-  playwright uvicorn pytest httpx
-prototype-venv/bin/python -m playwright install chromium
-```
+## Limits and scope
 
-The accompanying review bundle contains replayable upstream patches, base commit
-IDs, issue packets and a verification script. The example
-never imports private upstream internals. The upstream packages acquire no
-signin-window dependency, and local sign-in/tool schemas remain unchanged.
+- **Not qualified for live Amazon sign-in:** `--amazon` requires the managed browser policy (`policy_installed()`)
+  and has not been qualified against live Amazon accounts.
+- **Single-process writer boundary:** This prototype assumes one application process and one publisher per session
+  root. A thread-level cookie-file lock does not coordinate arbitrary external CLI or multi-process writers, and a
+  revision check during import is not a cross-process compare-and-swap.
+- **No cross-restart continuity:** Process restart does not preserve an active sign-in browser window.
 
-## Run locally
-
-Use Linux with Xvfb, x11vnc, and the pinned noVNC 1.6.0 assets described in the
-library's minimal Dockerfile. Create a private random token file, then run:
-
-```sh
-prototype-venv/bin/python signin-window/examples/amazon/app.py \
-  --state /tmp/amazon-prototype-state --token-file /path/to/private-token \
-  --novnc-dir /opt/novnc
-```
-
-Connect an MCP client to `http://127.0.0.1:8765/mcp` using that bearer, call
-`amazon_connect`, open the returned link and click the synthetic sign-in button.
-After completion, `check_session` uses the published session. MCP calls require
-the bearer; the viewer requires its own expiring link.
-
-`--amazon` selects the actual provider and requires the managed Chromium policy.
-Use that option only on an authorized deployed host. Actual Amazon login has not
-been qualified by this prototype. Stored/configured credentials and `AMAZON_`
-environment overrides are refused. The application binds loopback by default.
-
-## Acceptance
-
-With the three patched packages installed and browser/display dependencies ready:
-
-```sh
-SIGNIN_XVFB=Xvfb SIGNIN_X11VNC=x11vnc NOVNC_DIR=/opt/novnc \
-  prototype-venv/bin/python -m pytest signin-window/examples/amazon/test_acceptance.py -v
-```
-
-These tests drive real Chromium through noVNC, including remote keyboard input,
-and use the real upstream tools over MCP. They cover reload without another
-login, failure preserving the previous jar, saving after page closure, explicit
-cancel/cleanup, and refusing publication by a superseded attempt. Library tests
-also cover expiry without any requests and shutdown while saving. Upstream
-tests cover failed publication, changed jars and foreign-cookie rejection.
-
-## Limits
-
-This is one application process with one publisher per session root. The normal
-Amazon cookie-file lock coordinates threads, not arbitrary CLI/other-process
-writers. The import's revision check detects replacement during verification but
-is not a cross-process compare-and-swap. Adding a shared writer lease requires
-agreement across every writer. Session continuity across a process restart,
-mobile/password-manager acceptance and remote acknowledged handover are not
-claimed here. The existing tool's `sign_in` remains a local-browser operation;
-the added instructions direct remote users to `amazon_connect`.
+See [the API reference](../../docs/reference.md#embedded-human-viewing) for the embedded `LocalBackend` API and
+[`../../PERMISSIONS.md`](../../PERMISSIONS.md) for the ownership model.
