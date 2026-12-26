@@ -20,6 +20,8 @@ uv run pytest tests/test_paste_dom.py tests/test_mobile_dom.py tests/test_paste_
 ```
 
 Documentation-only changes need `git diff --check` and link checks.
+Run `python3 scripts/check_integrations.py` with the GitHub CLI signed in to check all three
+integration links against GitHub's rendered headings. This network check runs separately from the test suite.
 
 ## Rules and architecture boundaries
 

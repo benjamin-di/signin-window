@@ -1,0 +1,21 @@
+name: Integration links
+
+on:
+  schedule:
+    - cron: '17 7 * * 2'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd # v5
+        with:
+          persist-credentials: false
+      - run: python3 scripts/check_integrations.py
+        env:
+          GH_TOKEN: ${{ github.token }}

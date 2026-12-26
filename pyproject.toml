@@ -1,6 +1,6 @@
 [project]
 name = "signin-window"
-version = "1.2.1"
+version = "1.2.2"
 description = "Self-hosted browser sign-in for MCP servers and Python apps. Let people sign in from their phone or desktop through an expiring link."
 readme = "README.md"
 license = "MIT"
@@ -35,6 +35,9 @@ automation = ["pydantic>=2.11,<3"]
 chromium = ["pydantic>=2.11,<3", "patchright>=1.52,<2"]
 
 [project.urls]
+Documentation = "https://github.com/benjamin-di/signin-window/blob/main/docs/reference.md"
+Tutorial = "https://github.com/benjamin-di/signin-window#build-your-own-integration"
+Changelog = "https://github.com/benjamin-di/signin-window/blob/main/CHANGELOG.md"
 Homepage = "https://github.com/benjamin-di/signin-window"
 Issues = "https://github.com/benjamin-di/signin-window/issues"
 

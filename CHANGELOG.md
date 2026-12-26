@@ -1,5 +1,20 @@
 # Changelog
 
+## [1.2.2] - 2026-12-26
+
+### Changed
+
+- Adapt the ticket demo in four steps, from creating a sign-in link to checking the result. The package page now links to the tutorial, API reference and changelog.
+
+### Fixed
+
+- Send readers to the hosted sign-in sections of all three related projects and check those destinations weekly.
+
+### Upgrade
+
+- Action required: none.
+- Rollback: compatible with v1.2.1. The library code and API are unchanged.
+
 ## [1.2.1] - 2026-12-26
 
 ### Changed

@@ -1,12 +1,14 @@
 # signin-window
 
-**Let people sign in from their phone or laptop to a browser running on your server.**
+**Human sign-in for AI agents and headless applications.**
 
-A self-hosted Python library for [MCP](https://modelcontextprotocol.io) servers and headless apps.
-Send a temporary link when a website needs a human. The person signs in and completes verification.
-Your app checks the resulting session and can use it for the next request. No password or code needs to go into chat.
+When a website asks someone to sign in, send them a temporary link. They open your server's browser
+from their phone or laptop and complete verification. Your app checks the session and can resume the task.
+Passwords and codes stay out of chat. Only use a [server you trust](#security).
 
-[Try the demo](#try-the-demo) · [Install](#install) · [Integration guide](#choose-an-integration) · [API reference](https://github.com/benjamin-di/signin-window/blob/main/docs/reference.md) · [Security](#security)
+Self-hosted Python library · Works with [MCP](https://modelcontextprotocol.io) servers · No browser extension required
+
+[Try the demo](#try-the-demo) · [Install](#install) · [Build your own integration](#build-your-own-integration) · [API reference](https://github.com/benjamin-di/signin-window/blob/main/docs/reference.md) · [Security](#security)
 
 ![A local app opens an expiring link, a person signs in to the fictional Daybreak site through a phone-sized viewer, and the app shows seat 12A](https://raw.githubusercontent.com/benjamin-di/signin-window/main/docs/walkthrough.gif)
 
@@ -27,7 +29,7 @@ Open [the local ticket desk](http://127.0.0.1:8765/). Choose **Connect Daybreak*
 
 The demo uses a real Chromium window and a fictional site served entirely in memory.
 It accepts no credentials and discards its sample session. The viewer is available only on this computer.
-Press Ctrl+C to stop. [Setup, cancellation and troubleshooting](https://github.com/benjamin-di/signin-window/blob/main/examples/demo/README.md)
+Press Ctrl+C to stop. [Change the seat in code](#build-your-own-integration) · [Setup, cancellation and troubleshooting](https://github.com/benjamin-di/signin-window/blob/main/examples/demo/README.md)
 
 ## Install
 
@@ -41,19 +43,75 @@ needs Linux, a browser, a virtual display and noVNC static files. The
 uses Debian trixie, Playwright Chromium, Xvfb, x11vnc and noVNC 1.6.0.
 Visitors only need a web browser.
 
-## How it works
+## Build your own integration
 
-Imagine an assistant looking up a ticket. The booking site asks the passenger to sign in again.
+Start with [the ticket demo](https://github.com/benjamin-di/signin-window/blob/main/examples/demo/README.md).
+In [app.py](https://github.com/benjamin-di/signin-window/blob/main/examples/demo/app.py), find
+`link.show(name="Seat 12A")` in `accept`. Change the seat to **7B**, stop the demo with Ctrl+C,
+then run `docker compose up --build` again. Sign in as a guest. You should see **Coast Express · Seat 7B**.
+Change it back to **12A** before running the browser test.
 
-1. **Your app creates a link.** The passenger opens it and chooses when to start. A link preview alone opens no browser.
-2. **The passenger signs in.** The relay streams the server browser through noVNC. The person can tap, type or paste
-   on a phone, use a desktop keyboard, or cancel. The human sign-in modules never fill or submit the form.
-3. **Your app checks the result.** When saving starts, the live view closes. Your app verifies the account and decides
-   whether to keep the session. The link page receives status updates without session data.
+Where did that seat come from? The booking page never sees it. The app chooses what to show after it
+checks the result. Follow these four excerpts in the same file.
 
-Use a provider's official API and OAuth flow when they cover your needs. A remote window helps when the site
-requires an interactive browser on the server. Compared with setting up a general remote desktop, you get an
-expiring link per attempt, viewer lifecycle management and callbacks for your application.
+### 1. Give the person a link
+
+When the passenger chooses **Connect Daybreak**, the app creates a link for its one guest account.
+
+```python
+link = relay.create("guest")
+```
+
+The app redirects the passenger to `link.url`. A chat app can send the URL privately instead.
+Opening the link shows a start page. A link preview alone cannot start a browser.
+
+### 2. Open the intended site
+
+**Open sign-in window** starts the app's `sign_in` function. It opens Chromium on a virtual display
+and tells the viewer when the page is ready for the person.
+
+```python
+await page.goto(SITE + "/signin")
+window.waiting("example.com")
+```
+
+The demo serves the fictional site in memory and blocks other requests. Changing the URL alone
+won't connect a real site. For a real provider, use its supported sign-in flow and
+[restrict browser navigation](https://github.com/benjamin-di/signin-window/blob/main/docs/reference.md#locking-the-browser-down).
+
+### 3. Recognise completion
+
+The guest button leads to a confirmation page. The app closes the live view before returning the result
+to the relay. The person can cancel while the app waits.
+
+```python
+if page.url == SITE + "/confirm":
+    window.saving()
+    return {"cookies": await context.cookies(SITE)}
+```
+
+The URL is a cue to start checking. It cannot prove which account signed in.
+
+### 4. Check the result and decide what to keep
+
+The relay calls `accept` through `on_signed_in`. Only a matching fictional guest marker reaches these lines.
+
+```python
+link.show(name="Seat 12A")
+return "connected"
+```
+
+The demo discards the session. A real app must verify the provider account, permissions and current
+attempt before saving anything. Give the viewer only the information the person needs.
+
+**Wiring it together.** In `make_app`, construct `LocalBackend` on the running event loop.
+Mount the relay routes and keep both `windows.lifespan()` and `relay.lifespan()` active while serving.
+[See the full setup](https://github.com/benjamin-di/signin-window/blob/main/examples/demo/app.py)
+and [the browser test](https://github.com/benjamin-di/signin-window/blob/main/examples/demo/test_demo.py).
+
+Use the provider's official API and OAuth flow when they cover your needs. If a site requires an
+interactive server browser, signin-window adds expiring links, viewer access controls and application
+callbacks to noVNC's remote display.
 
 ## Choose an integration
 
@@ -83,9 +141,9 @@ For shared apps, an assistant can instead link to a permanent connections page w
 
 Three related open-source projects from the same maintainer illustrate different designs.
 
-- [Google Photos MCP](https://github.com/benjamin-di/google-photos-mcp#signing-in-with-a-link) keeps the browser profile and lets the account owner manage connections.
-- [Uber MCP](https://github.com/benjamin-di/uber-mcp-server#signing-in-with-a-link) hands the session to an application callback for verification.
-- [HKTVmall MCP](https://github.com/benjamin-di/hktvmall-mcp-server) separates shared account use from the ability to manage sign-in.
+- [Google Photos MCP](https://github.com/benjamin-di/google-photos-mcp/blob/main/docs/REFERENCE.md#signing-in-with-a-link) keeps the browser profile and lets the account owner manage connections.
+- [Uber MCP](https://github.com/benjamin-di/uber-mcp-server/blob/main/docs/reference.md#signing-in-with-a-link) hands the session to an application callback for verification.
+- [HKTVmall MCP](https://github.com/benjamin-di/hktvmall-mcp-server#hosting-several-people) separates shared account use from the ability to manage sign-in.
 
 ## Security
 
