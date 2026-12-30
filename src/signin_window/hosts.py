@@ -12,12 +12,66 @@ A sign-in window shows a real browser to a person; it must not become a general 
 
 from __future__ import annotations
 
+import ipaddress
 import os
+import re
 from collections.abc import Iterable, Mapping
 from typing import Any
 from urllib.parse import urlsplit
 
 PROXY_VARIABLES = ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy")
+_DNS_LABEL = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$")
+
+
+def _has_control(value: str) -> bool:
+    return any(ord(char) < 32 or ord(char) == 127 for char in value)
+
+
+def _has_control_or_whitespace(value: str) -> bool:
+    return any(char.isspace() or ord(char) < 32 or ord(char) == 127 for char in value)
+
+
+def _valid_resolver_host(host: str) -> bool:
+    if not host or len(host) > 253 or "%" in host or _has_control_or_whitespace(host):
+        return False
+    if ":" in host:
+        try:
+            ipaddress.IPv6Address(host)
+        except ValueError:
+            return False
+        return True
+    try:
+        ipaddress.IPv4Address(host)
+        return True
+    except ValueError:
+        pass
+    labels = host.split(".")
+    if labels[-1].isdigit():
+        return False
+    return all(_DNS_LABEL.fullmatch(label) for label in labels)
+
+
+def normalize_origin(url: str) -> str:
+    """Canonical ``scheme://host[:port]`` origin for http/https URLs, or ``""`` if invalid."""
+    if not isinstance(url, str) or not url or _has_control_or_whitespace(url):
+        return ""
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+    except ValueError:
+        return ""
+    if (
+        parts.scheme not in {"http", "https"}
+        or not parts.hostname
+        or parts.username is not None
+        or parts.password is not None
+    ):
+        return ""
+    host = parts.hostname.lower()
+    if ":" in host:
+        host = f"[{host}]"
+    suffix = "" if port is None or (parts.scheme, port) in {("http", 80), ("https", 443)} else f":{port}"
+    return f"{parts.scheme}://{host}{suffix}"
 
 
 def host_matches(host: str, parent: str) -> bool:
@@ -52,9 +106,21 @@ def proxy_hosts(env: Mapping[str, str] | None = None) -> list[str]:
     env = os.environ if env is None else env
     found: list[str] = []
     for name in PROXY_VARIABLES:
-        value = env.get(name, "").strip()
-        host = urlsplit(value if "://" in value else f"//{value}").hostname if value else None
-        if host and host not in found:
+        raw = env.get(name, "")
+        if not raw or _has_control(raw):
+            continue
+        value = raw.strip(" ")
+        if not value or _has_control_or_whitespace(value) or "," in value or ";" in value:
+            continue
+        try:
+            parts = urlsplit(value if "://" in value else f"//{value}")
+            _ = parts.port
+        except ValueError:
+            continue
+        host = (parts.hostname or "").strip(".").lower()
+        if not _valid_resolver_host(host):
+            continue
+        if host not in found:
             found.append(host)
     return found
 
@@ -62,9 +128,22 @@ def proxy_hosts(env: Mapping[str, str] | None = None) -> list[str]:
 def host_resolver_rules(hosts: Iterable[str], proxies: Iterable[str] = ()) -> str:
     """Chromium's ``--host-resolver-rules`` value: only ``hosts`` (and subdomains) and ``proxies`` resolve."""
     rules = ["MAP * ~NOTFOUND"]
-    for host in hosts:
-        host = host.strip(".").lower()
-        if host:
-            rules += [f"EXCLUDE {host}", f"EXCLUDE *.{host}"]
-    rules += [f"EXCLUDE {host}" for host in proxies]
+    for raw_host in hosts:
+        if not raw_host:
+            continue
+        host = raw_host.strip(".").lower()
+        if not host:
+            continue
+        if not _valid_resolver_host(host):
+            raise ValueError(f"invalid host for resolver rules: {raw_host!r}")
+        rules += [f"EXCLUDE {host}", f"EXCLUDE *.{host}"]
+    for raw_proxy in proxies:
+        if not raw_proxy:
+            continue
+        proxy = raw_proxy.strip(".").lower()
+        if not proxy:
+            continue
+        if not _valid_resolver_host(proxy):
+            raise ValueError(f"invalid proxy host for resolver rules: {raw_proxy!r}")
+        rules.append(f"EXCLUDE {proxy}")
     return ", ".join(rules)

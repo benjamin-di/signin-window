@@ -186,3 +186,85 @@ def test_profile_symlink_is_rejected(tmp_path: Path) -> None:
     profile.symlink_to(actual, target_is_directory=True)
     with pytest.raises(BrowserRuntimeError, match="profile_invalid"):
         prepare_profile(profile)
+
+
+def test_capture_returns_none_and_closes_pidfd_when_cmdline_disappears(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    singleton(tmp_path, os.getpid())
+    closed: list[int] = []
+    real_close = OwnedBrowserProcess.close
+
+    def track_close(self: OwnedBrowserProcess) -> None:
+        closed.append(self._descriptor)
+        real_close(self)
+
+    monkeypatch.setattr(OwnedBrowserProcess, "close", track_close)
+    real_read_bytes = Path.read_bytes
+
+    def disappearing_cmdline(self: Path) -> bytes:
+        if self == Path(f"/proc/{os.getpid()}/cmdline"):
+            raise FileNotFoundError(str(self))
+        return real_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", disappearing_cmdline)
+    assert OwnedBrowserProcess.capture(tmp_path) is None
+    assert len(closed) == 1 and closed[0] >= 0
+
+
+def test_capture_returns_none_and_closes_pidfd_for_zombie_empty_cmdline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    singleton(tmp_path, os.getpid())
+    closed: list[int] = []
+    real_close = OwnedBrowserProcess.close
+
+    def track_close(self: OwnedBrowserProcess) -> None:
+        closed.append(self._descriptor)
+        real_close(self)
+
+    monkeypatch.setattr(OwnedBrowserProcess, "close", track_close)
+    real_read_bytes = Path.read_bytes
+    exited_calls = 0
+
+    def fake_exited(self: OwnedBrowserProcess, timeout: float = 0) -> bool:
+        nonlocal exited_calls
+        exited_calls += 1
+        # First check (before cmdline read) sees process not yet exited;
+        # second check (after empty cmdline read) sees process has exited.
+        return exited_calls >= 2
+
+    def empty_cmdline(self: Path) -> bytes:
+        if self == Path(f"/proc/{os.getpid()}/cmdline"):
+            return b""
+        return real_read_bytes(self)
+
+    monkeypatch.setattr(OwnedBrowserProcess, "exited", fake_exited)
+    monkeypatch.setattr(Path, "read_bytes", empty_cmdline)
+    assert OwnedBrowserProcess.capture(tmp_path) is None
+    assert len(closed) == 1 and closed[0] >= 0
+
+
+def test_capture_raises_unverified_and_closes_pidfd_on_cmdline_permission_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    singleton(tmp_path, os.getpid())
+    closed: list[int] = []
+    real_close = OwnedBrowserProcess.close
+
+    def track_close(self: OwnedBrowserProcess) -> None:
+        closed.append(self._descriptor)
+        real_close(self)
+
+    monkeypatch.setattr(OwnedBrowserProcess, "close", track_close)
+    real_read_bytes = Path.read_bytes
+
+    def denied_cmdline(self: Path) -> bytes:
+        if self == Path(f"/proc/{os.getpid()}/cmdline"):
+            raise PermissionError(str(self))
+        return real_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", denied_cmdline)
+    with pytest.raises(BrowserRuntimeError, match="profile_owner_unverified"):
+        OwnedBrowserProcess.capture(tmp_path)
+    assert len(closed) == 1 and closed[0] >= 0

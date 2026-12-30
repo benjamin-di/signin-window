@@ -102,27 +102,30 @@ class RecaptchaImageSelectSolver:
         """Run at most ``max_rounds`` bounded rounds; True only when the
         challenge surface is gone. Never raises for an operational failure."""
 
-        started = self._clock()
-        rounds = 0
-        misses = 0
-        while rounds < self._max_rounds and misses < _MAX_SURFACE_MISSES:
-            if self._cleared():
-                return True
-            remaining = self._wall_budget - (self._clock() - started)
-            if remaining <= 0:
-                break
-            frame = self._challenge_frame()
-            if frame is None or not self._wait_for_challenge(frame, remaining):
-                misses += 1
-                self._drain(min(1.0, remaining))
-                continue
-            rounds += 1
-            outcome = self._round(frame, started)
-            if outcome is _RoundOutcome.FAILED:
-                return False
-            if outcome is _RoundOutcome.APPLIED:
-                self._await_round_result(started)
-        return self._cleared()
+        try:
+            started = self._clock()
+            rounds = 0
+            misses = 0
+            while rounds < self._max_rounds and misses < _MAX_SURFACE_MISSES:
+                if self._cleared():
+                    return True
+                remaining = self._wall_budget - (self._clock() - started)
+                if remaining <= 0:
+                    break
+                frame = self._challenge_frame()
+                if frame is None or not self._wait_for_challenge(frame, remaining):
+                    misses += 1
+                    self._drain(min(1.0, remaining))
+                    continue
+                rounds += 1
+                outcome = self._round(frame, started)
+                if outcome is _RoundOutcome.FAILED:
+                    return False
+                if outcome is _RoundOutcome.APPLIED:
+                    self._await_round_result(started)
+            return self._cleared()
+        except Exception:
+            return False
 
     def _cleared(self) -> bool:
         frame = self._challenge_frame()
@@ -188,6 +191,8 @@ class RecaptchaImageSelectSolver:
             self._click_control(frame, VERIFY_SELECTOR)
             return _RoundOutcome.APPLIED
         fresh = self._tiles(frame)
+        if len(fresh) != len(tiles) or any(index < 1 or index > len(fresh) for index in plan.indices):
+            return _RoundOutcome.STALE
         for position, index in enumerate(plan.indices):
             self._click_box(fresh[index - 1][1])
             self._drain(0.25 + (position % 3) * 0.12)

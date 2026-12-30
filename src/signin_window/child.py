@@ -18,6 +18,7 @@ without one, the whole group is stopped and ``WindowFailed`` is raised.
 from __future__ import annotations
 
 import asyncio
+import codecs
 import contextlib
 import json
 import os
@@ -68,6 +69,56 @@ def parse(line: bytes, prefix: str = PREFIX) -> dict[str, Any] | None:
     return message if isinstance(message, dict) else None
 
 
+async def _drain_oversized_line(reader: asyncio.StreamReader, *, prefix: str, initial_consumed: int) -> None:
+    decoder = codecs.getincrementaldecoder("utf-8")("replace")
+    head = ""
+    saw_non_ws = False
+
+    def feed(chunk: bytes, *, final: bool = False) -> None:
+        nonlocal head, saw_non_ws
+        if len(head) >= len(prefix):
+            return
+        text = decoder.decode(chunk, final=final)
+        if not saw_non_ws:
+            text = text.lstrip()
+            if text:
+                saw_non_ws = True
+        if text:
+            head += text[: len(prefix) - len(head)]
+
+    feed(await reader.readexactly(initial_consumed))
+    while True:
+        try:
+            tail = await reader.readuntil(b"\n")
+        except asyncio.IncompleteReadError as eof_exc:
+            feed(eof_exc.partial, final=True)
+            break
+        except asyncio.LimitOverrunError as more_exc:
+            feed(await reader.readexactly(more_exc.consumed))
+            continue
+        feed(tail, final=True)
+        break
+    if head.startswith(prefix):
+        raise WindowFailed("line_too_long") from None
+
+
+async def _read_line(reader: asyncio.StreamReader, *, prefix: str) -> bytes:
+    """Read one stdout line, draining oversized lines instead of raising ``ValueError``.
+
+    Oversized non-protocol lines are discarded cleanly so subsequent lines are still read.
+    Oversized lines whose leading-whitespace-stripped start matches ``prefix`` raise
+    ``WindowFailed("line_too_long")``.
+    """
+    while True:
+        try:
+            return await reader.readuntil(b"\n")
+        except asyncio.IncompleteReadError as exc:
+            return exc.partial
+        except asyncio.LimitOverrunError as exc:
+            await _drain_oversized_line(reader, prefix=prefix, initial_consumed=exc.consumed)
+            # Oversized non-protocol noise line drained; continue to the next line.
+
+
 async def run_child(
     window: Window,
     argv: Sequence[str],
@@ -101,7 +152,7 @@ async def run_child(
     unexpected_session = False
     assert process.stdout is not None
     try:
-        while line := await process.stdout.readline():
+        while line := await _read_line(process.stdout, prefix=prefix):
             message = parse(line, prefix)
             if message is None:
                 continue

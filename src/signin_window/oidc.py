@@ -7,6 +7,7 @@ never belong in this browser session store.
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import html
@@ -285,61 +286,83 @@ class BrowserStore:
                     db.execute("DELETE FROM sessions WHERE id=?", (member_id,))
                 db.execute("DELETE FROM session_families WHERE family=?", (family,))
 
-    def save_if_not_revoked(self, sid, data, old_sid=""):
-        """Atomically verify ``old_sid`` and its family were not revoked and persist ``sid`` in one transaction."""
-        import json
-
+    def _save_if_not_revoked_in_tx(self, db, sid, data, *, old_dig: str = "", now: float | None = None) -> bool:
         if not _SID.fullmatch(sid):
             raise ValueError("Invalid browser session reference")
-        expires = min(self.clock() + self.max_age, float(data.get("expires", self.clock() + self.max_age)))
+        now = self.clock() if now is None else now
+        expires = min(now + self.max_age, float(data.get("expires", now + self.max_age)))
         pending = data.get("pending_expires")
         if isinstance(pending, int | float) and not isinstance(pending, bool) and math.isfinite(pending):
-            expires = min(self.clock() + self.max_age, max(expires, pending))
-        now = self.clock()
+            expires = min(now + self.max_age, max(expires, pending))
         dig = self.digest(sid)
         issuer = data.get("issuer") if isinstance(data.get("issuer"), str) else None
         sub = data.get("sub") if isinstance(data.get("sub"), str) else None
+        family = data.get("_family") if isinstance(data.get("_family"), str) else None
+        if old_dig:
+            if family is None:
+                row = db.execute("SELECT family FROM session_families WHERE id=?", (old_dig,)).fetchone()
+                if row:
+                    family = row[0]
+            revoked = db.execute("SELECT 1 FROM revocations WHERE id=? AND expires>?", (old_dig, now)).fetchone()
+            if revoked is not None:
+                return False
+            db.execute("DELETE FROM sessions WHERE id=?", (old_dig,))
+            db.execute("DELETE FROM pending_logins WHERE sid_digest=?", (old_dig,))
+        if family is None:
+            family = "fam:" + secrets.token_urlsafe(18)
+        else:
+            fam_revoked = db.execute("SELECT 1 FROM revocations WHERE id=? AND expires>?", (family, now)).fetchone()
+            if fam_revoked is not None:
+                return False
+        stored = {**data, "_family": family}
+        encoded = json.dumps(stored)
+        if not math.isfinite(expires) or len(encoded) > 65536:
+            raise ValueError("Browser session exceeds its bounds")
+        db.execute("DELETE FROM sessions WHERE expires<=?", (now,))
+        db.execute("DELETE FROM session_families WHERE expires<=?", (now,))
+        db.execute(
+            "DELETE FROM sessions WHERE id IN (SELECT id FROM sessions ORDER BY expires DESC LIMIT -1 OFFSET 4095)"
+        )
+        db.execute(
+            "INSERT OR REPLACE INTO sessions (id, data, expires, issuer, sub) VALUES (?,?,?,?,?)",
+            (dig, encoded, expires, issuer, sub),
+        )
+        fam_exp = max(expires, now + _PENDING_SECONDS)
+        db.execute("INSERT OR REPLACE INTO session_families VALUES (?,?,?)", (dig, family, fam_exp))
+        if old_dig:
+            db.execute("INSERT OR REPLACE INTO session_families VALUES (?,?,?)", (old_dig, family, fam_exp))
+        return True
+
+    def save_if_not_revoked(self, sid, data, old_sid=""):
+        """Atomically verify ``old_sid`` and its family were not revoked and persist ``sid`` in one transaction."""
+        if not _SID.fullmatch(sid):
+            raise ValueError("Invalid browser session reference")
+        old_dig = self.digest(old_sid) if old_sid and isinstance(old_sid, str) and _SID.fullmatch(old_sid) else ""
         with self.db() as db:
             db.execute("BEGIN IMMEDIATE")
-            family = data.get("_family") if isinstance(data.get("_family"), str) else None
-            if old_sid and isinstance(old_sid, str) and _SID.fullmatch(old_sid):
-                old_dig = self.digest(old_sid)
-                if family is None:
-                    row = db.execute("SELECT family FROM session_families WHERE id=?", (old_dig,)).fetchone()
-                    if row:
-                        family = row[0]
-                revoked = db.execute("SELECT 1 FROM revocations WHERE id=? AND expires>?", (old_dig, now)).fetchone()
-                if revoked is not None:
-                    return False
+            return self._save_if_not_revoked_in_tx(db, sid, data, old_dig=old_dig)
+
+    def commit_session(self, old, original, data, *, rotate: bool = False) -> tuple[bool, str]:
+        """Atomically consume/rotate/save or delete a browser session in a single transaction."""
+        sid = secrets.token_urlsafe(32)
+        now = self.clock()
+        old_valid = isinstance(old, str) and bool(_SID.fullmatch(old))
+        old_dig = self.digest(old) if old_valid else ""
+        with self.db() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if old_valid and original and not rotate and data:
+                consumed = db.execute(
+                    "DELETE FROM sessions WHERE id=? AND expires>? RETURNING id", (old_dig, now)
+                ).fetchone()
+                if consumed is None:
+                    data = {k: v for k, v in data.items() if k in _PENDING_KEYS or k.startswith("_state_")}
+            if data:
+                saved = self._save_if_not_revoked_in_tx(db, sid, data, old_dig=old_dig, now=now)
+                return saved, sid
+            if old_valid:
                 db.execute("DELETE FROM sessions WHERE id=?", (old_dig,))
                 db.execute("DELETE FROM pending_logins WHERE sid_digest=?", (old_dig,))
-            if family is None:
-                family = "fam:" + secrets.token_urlsafe(18)
-            else:
-                fam_revoked = db.execute("SELECT 1 FROM revocations WHERE id=? AND expires>?", (family, now)).fetchone()
-                if fam_revoked is not None:
-                    return False
-            stored = {**data, "_family": family}
-            encoded = json.dumps(stored)
-            if not math.isfinite(expires) or len(encoded) > 65536:
-                raise ValueError("Browser session exceeds its bounds")
-            db.execute("DELETE FROM sessions WHERE expires<=?", (now,))
-            db.execute("DELETE FROM session_families WHERE expires<=?", (now,))
-            db.execute(
-                "DELETE FROM sessions WHERE id IN (SELECT id FROM sessions ORDER BY expires DESC LIMIT -1 OFFSET 4095)"
-            )
-            db.execute(
-                "INSERT OR REPLACE INTO sessions (id, data, expires, issuer, sub) VALUES (?,?,?,?,?)",
-                (dig, encoded, expires, issuer, sub),
-            )
-            fam_exp = max(expires, now + _PENDING_SECONDS)
-            db.execute("INSERT OR REPLACE INTO session_families VALUES (?,?,?)", (dig, family, fam_exp))
-            if old_sid and isinstance(old_sid, str) and _SID.fullmatch(old_sid):
-                db.execute(
-                    "INSERT OR REPLACE INTO session_families VALUES (?,?,?)",
-                    (self.digest(old_sid), family, fam_exp),
-                )
-        return True
+            return False, sid
 
     def apply_backchannel_logout(self, jti: str, issuer: str, sub: str, *, ttl: float = _LOGOUT_JTI_TTL) -> bool:
         """Atomically record ``jti`` and revoke all sessions, families, and pending logins for ``(issuer, sub)``."""
@@ -512,6 +535,7 @@ class BrowserAuth:
         suite: SuiteDirectory | None = None,
         home: str = "/connections/",
         return_path: Callable[[str], bool] | None = None,
+        trust_env: bool = False,
     ):
         if (
             not isinstance(home, str)
@@ -522,6 +546,7 @@ class BrowserAuth:
         ):
             raise ValueError("Browser home must be a clean local path starting with /")
         self.config = config
+        self.trust_env = trust_env
         self.page_identity = identity
         self._suite_source = SuiteSource(directory=suite) if suite is not None else SuiteSource.from_environment()
         self.on_group_refused = on_group_refused
@@ -547,6 +572,7 @@ class BrowserAuth:
             "token_endpoint_auth_method": "client_secret_basic" if config.client_secret else "none",
             "timeout": 10,
             "follow_redirects": False,
+            "trust_env": trust_env,
         }
         if transport is not None:
             kwargs["transport"] = transport
@@ -727,18 +753,39 @@ class BrowserAuth:
             return self._logout_page(destination)
         return RedirectResponse(self._login_link(destination, automatic=True), status_code=303, headers=PAGE_HEADERS)
 
+    async def _validated_metadata(self, *, require_auth_endpoints: bool = True) -> dict:
+        metadata = await self.client.load_server_metadata()
+        if not isinstance(metadata, dict) or metadata.get("issuer") != self.config.issuer:
+            raise ValueError("issuer mismatch")
+        fields = ("authorization_endpoint", "token_endpoint", "jwks_uri") if require_auth_endpoints else ("jwks_uri",)
+        for name in fields:
+            raw = metadata.get(name, "")
+            if not isinstance(raw, str):
+                raise ValueError("identity endpoint must use HTTPS")
+            endpoint = urlsplit(raw)
+            local = self.config.allow_loopback_http and endpoint.hostname in ("127.0.0.1", "localhost")
+            if (
+                not endpoint.hostname
+                or endpoint.username
+                or endpoint.password
+                or endpoint.fragment
+                or (endpoint.scheme != "https" and not (local and endpoint.scheme == "http"))
+            ):
+                raise ValueError("identity endpoint must use HTTPS")
+        return metadata
+
     async def login(self, request: Request):
         destination = self._destination(request.query_params.get("next", self.home))
         automatic = request.query_params.get("automatic") == "1"
         if automatic:
             if self._signed_out in request.cookies:
                 return self._logout_page(destination)
-            if self.identity(request) is not None:
+            if await asyncio.to_thread(self.identity, request) is not None:
                 return RedirectResponse(destination, status_code=303, headers=PAGE_HEADERS)
         # Starting a sign-in never ends the current one: an abandoned, cancelled, concurrent or refused attempt
         # leaves the verified session and any sibling in-flight login states usable.
         old = request.cookies.get(self.cookie, "")
-        minted = not self.store.has_active_sid(old)
+        minted = not await asyncio.to_thread(self.store.has_active_sid, old)
         sid = secrets.token_urlsafe(32) if minted else old
         step_up = request.query_params.get("reauth") == "1"
         started_at = self.store.clock()
@@ -746,20 +793,7 @@ class BrowserAuth:
         saved_session = request.scope["session"]
         pending_session: dict = {}
         try:
-            metadata = await self.client.load_server_metadata()
-            if metadata.get("issuer") != self.config.issuer:
-                raise ValueError("issuer mismatch")
-            for name in ("authorization_endpoint", "token_endpoint", "jwks_uri"):
-                endpoint = urlsplit(metadata.get(name, ""))
-                local = self.config.allow_loopback_http and endpoint.hostname in ("127.0.0.1", "localhost")
-                if (
-                    not endpoint.hostname
-                    or endpoint.username
-                    or endpoint.password
-                    or endpoint.fragment
-                    or (endpoint.scheme != "https" and not (local and endpoint.scheme == "http"))
-                ):
-                    raise ValueError("identity endpoint must use HTTPS")
+            await self._validated_metadata()
             request.scope["session"] = pending_session
             try:
                 response = await self.client.authorize_redirect(
@@ -781,13 +815,15 @@ class BrowserAuth:
             }
             if step_up:
                 pending_payload["reauth_started"] = started_at
-            if not self.store.save_pending(sid, state, pending_payload, expires=pending_expires):
+            if not await asyncio.to_thread(
+                self.store.save_pending, sid, state, pending_payload, expires=pending_expires
+            ):
                 raise ValueError("session revoked")
             # Refresh cookie Max-Age with the same sid so step-ups or retries near expiry outlive _PENDING_SECONDS
             # without rotating away sibling in-flight logins.
             cookie_max_age = (
                 self.config.session_max_age + _PENDING_SECONDS
-                if self.identity(request) is not None
+                if await asyncio.to_thread(self.identity, request) is not None
                 else _PENDING_SECONDS
             )
             request.scope["pending_browser_cookie_max_age"] = cookie_max_age
@@ -827,7 +863,7 @@ class BrowserAuth:
             if not isinstance(state, str) or not state:
                 reason = "missing_state"
                 raise ValueError("missing state")
-            pending_data = self.store.claim_pending(old, state)
+            pending_data = await asyncio.to_thread(self.store.claim_pending, old, state)
             if pending_data is None:
                 reason = "already_consumed"
                 raise ValueError("callback already consumed")
@@ -854,6 +890,7 @@ class BrowserAuth:
                 }.get(request.query_params["error"], ("provider_error", 403, title))
                 raise ValueError("Authorization did not complete")
             reason = "token_exchange"
+            await self._validated_metadata()
             saved_session = request.scope["session"]
             request.scope["session"] = dict(pending_data)
             try:
@@ -947,7 +984,7 @@ class BrowserAuth:
                 request.scope["keep_browser_session"] = True
             else:
                 request.session.clear()
-                self.store.revoke(old)
+                await asyncio.to_thread(self.store.revoke, old)
                 request.scope["rotate_browser_session"] = True
             if reason in {"group_refused", "host_refused"}:
                 title = "This account does not have access"
@@ -966,9 +1003,9 @@ class BrowserAuth:
 
     async def logout(self, request: Request):
         if not self.origin_ok(request):
-            return self.refused(request)
+            return await asyncio.to_thread(self.refused, request)
         old = request.cookies.get(self.cookie, "")
-        self.store.revoke(old)
+        await asyncio.to_thread(self.store.revoke, old)
         request.session.clear()
         if old:
             request.scope["rotate_browser_session"] = True
@@ -1006,19 +1043,7 @@ class BrowserAuth:
                 raise ValueError("malformed or disallowed JWS header")
 
             reason = "provider_metadata"
-            metadata = await self.client.load_server_metadata()
-            if metadata.get("issuer") != self.config.issuer:
-                raise ValueError("issuer mismatch")
-            jwks_uri = urlsplit(metadata.get("jwks_uri", ""))
-            local = self.config.allow_loopback_http and jwks_uri.hostname in ("127.0.0.1", "localhost")
-            if (
-                not jwks_uri.hostname
-                or jwks_uri.username
-                or jwks_uri.password
-                or jwks_uri.fragment
-                or (jwks_uri.scheme != "https" and not (local and jwks_uri.scheme == "http"))
-            ):
-                raise ValueError("jwks_uri must use HTTPS")
+            await self._validated_metadata(require_auth_endpoints=False)
 
             reason = "invalid_signature"
             jwk_set = await self.client.fetch_jwk_set()
@@ -1073,7 +1098,7 @@ class BrowserAuth:
                 raise ValueError("logout jti and sub are required")
 
             reason = "store_error"
-            if not self.store.apply_backchannel_logout(jti, self.config.issuer, sub):
+            if not await asyncio.to_thread(self.store.apply_backchannel_logout, jti, self.config.issuer, sub):
                 reason = "replayed_jti"
                 raise ValueError("replayed logout token")
             return Response(status_code=200, headers={"Cache-Control": "no-store"})
@@ -1097,7 +1122,7 @@ class BrowserAuth:
                 return await app(scope, receive, send)
             request = HTTPConnection(scope)
             old = request.cookies.get(auth.cookie, "")
-            original = auth.store.load(old)
+            original = await asyncio.to_thread(auth.store.load, old)
             scope["session"] = dict(original)
 
             async def respond(message):
@@ -1119,15 +1144,13 @@ class BrowserAuth:
                     elif scope.get("keep_browser_session"):
                         pass  # Leave the stored row and the cookie exactly as they are.
                     elif data != original or scope.get("rotate_browser_session"):
-                        saved = False
-                        sid = secrets.token_urlsafe(32)
-                        if old and original and not scope.get("rotate_browser_session") and data:
-                            if not auth.store.consume(old):
-                                data = {k: v for k, v in data.items() if k in _PENDING_KEYS or k.startswith("_state_")}
-                        if data:
-                            saved = auth.store.save_if_not_revoked(sid, data, old_sid=old)
-                        elif old:
-                            auth.store.delete(old)
+                        saved, sid = await asyncio.to_thread(
+                            auth.store.commit_session,
+                            old,
+                            original,
+                            dict(data),
+                            rotate=bool(scope.get("rotate_browser_session")),
+                        )
                         cookie = Response()
                         cookie.set_cookie(
                             auth.cookie,

@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import re
 from contextlib import nullcontext
-from urllib.parse import urlsplit
 
+from ..hosts import normalize_origin
 from .auth import AuthBrowserSession as BrowserSession
 from .auth import SecretDeliveryError as LoginInfrastructureError
 from .secrets import (
@@ -127,17 +127,7 @@ class CredentialFiller:
 
 
 def _origin(url: str) -> str:
-    try:
-        parsed = urlsplit(url)
-        port = parsed.port
-    except ValueError:
-        return ""
-    if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username or parsed.password:
-        return ""
-    host = parsed.hostname.lower()
-    default_port = (parsed.scheme == "https" and port == 443) or (parsed.scheme == "http" and port == 80)
-    port_suffix = "" if port is None or default_port else f":{port}"
-    return f"{parsed.scheme}://{host}{port_suffix}"
+    return normalize_origin(url)
 
 
 class OpSecretFiller(CredentialFiller):

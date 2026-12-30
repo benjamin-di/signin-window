@@ -4,6 +4,7 @@ sessions, one window per key, time limits, the shared lock, and the bearer and v
 from __future__ import annotations
 
 import asyncio
+import json
 import socket
 import sys
 import threading
@@ -1190,3 +1191,267 @@ def test_reopened_resets_to_false_on_every_window_ending(tmp_path):
         assert client.delete(f"/logins/{wid}", headers=AUTH).status_code == 204
         assert client.get(f"/logins/{wid}", headers=AUTH).json()["state"] == "closed"
         assert client.get(f"/logins/{wid}", headers=AUTH).json()["reopened"] is False
+
+
+# ---------------------------------------------------------------------------
+# Slice 1: Shutdown/lifecycle guards, bounded save deadlines, cancel_window,
+# release flushing, and display env/cancellation hardening
+# ---------------------------------------------------------------------------
+
+
+def test_start_after_close_all_raises_busy_and_spawns_nothing():
+    started: list[str] = []
+
+    async def runner(window):
+        started.append(window.id)
+        window.waiting("accounts.example.com")
+        await asyncio.Event().wait()
+
+    async def exercise():
+        windows = no_display(Windows(runner, slots=2))
+        await windows.close_all()
+        with pytest.raises(service.Busy):
+            await windows.start()
+        assert started == []
+        assert windows._windows == {}
+
+    asyncio.run(exercise())
+
+
+def test_waiting_and_saving_are_noops_after_cancelled_ended_or_shutting_down():
+    w1 = service.Window("w1" + "0" * 22, "desktop", 0, 0.0, 60.0)
+    w1.cancelled.set()
+    w1.waiting("accounts.example.com")
+    assert w1.state == "starting" and w1.host == ""
+    w1.saving()
+    assert w1.state == "starting" and w1.saving_at is None
+
+    w2 = service.Window("w2" + "0" * 22, "desktop", 0, 0.0, 60.0)
+    w2.ended_at = 10.0
+    w2.waiting("accounts.example.com")
+    assert w2.state == "starting" and w2.host == ""
+    w2.saving()
+    assert w2.state == "starting" and w2.saving_at is None
+
+    w3 = service.Window("w3" + "0" * 22, "desktop", 0, 0.0, 60.0)
+    w3._shutting_down.set()
+    w3.waiting("accounts.example.com")
+    assert w3.state == "starting" and w3.host == ""
+    w3.saving()
+    assert w3.state == "starting" and w3.saving_at is None
+
+    w4 = service.Window("w4" + "0" * 22, "desktop", 0, 0.0, 60.0)
+    w4.finish("connected")
+    w4.waiting("accounts.example.com")
+    assert w4.state == "starting" and w4.host == ""
+    w4.saving()
+    assert w4.state == "starting" and w4.saving_at is None
+
+
+@pytest.mark.parametrize("frozen_clock", [False, True])
+def test_close_all_enforces_saving_deadline_while_another_window_is_slow_to_close(frozen_clock):
+    async def exercise():
+        saving_entered = asyncio.Event()
+        slow_waiting = asyncio.Event()
+        saving_cancelled_at: list[float] = []
+
+        async def runner(window):
+            if window.params.get("role") == "saving":
+                window.waiting("accounts.example.com")
+                window.saving()
+                saving_entered.set()
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    saving_cancelled_at.append(time.monotonic())
+                    raise
+            else:
+                window.waiting("accounts.example.com")
+                slow_waiting.set()
+                try:
+                    await asyncio.Event().wait()
+                except asyncio.CancelledError:
+                    await asyncio.sleep(0.35)
+                    raise
+
+        clock = (lambda: 1000.0) if frozen_clock else time.monotonic
+        windows = no_display(Windows(runner, slots=2, save_seconds=0.08, clock=clock))
+        # Start slow non-saving window FIRST so sequential close() would block on it before checking saving!
+        await windows.start(params={"role": "slow"})
+        await asyncio.wait_for(slow_waiting.wait(), timeout=2)
+        saving_w = await windows.start(params={"role": "saving"})
+        await asyncio.wait_for(saving_entered.wait(), timeout=2)
+        assert saving_w.saving_at is not None
+
+        t0 = time.monotonic()
+        await asyncio.wait_for(windows.close_all(), timeout=3)
+        assert len(saving_cancelled_at) == 1
+        # Must be cancelled near saving_at + save_seconds (0.08s), NOT delayed by slow window's 0.35s close!
+        assert saving_cancelled_at[0] - t0 < 0.25
+
+    asyncio.run(exercise())
+
+
+def test_cancel_window_keep_reopened_preserves_saving_and_reopened_atomically():
+    async def exercise():
+        closed_ids: list[tuple[str, bool]] = []
+
+        class SubWindows(Windows):
+            async def close(self, window_id: str, *, cancel_only: bool = False) -> None:
+                closed_ids.append((window_id, cancel_only))
+                await super().close(window_id, cancel_only=cancel_only)
+
+        windows = no_display(SubWindows(waiting_until({}), slots=3, save_seconds=0.05))
+        w_saving = await windows.start()
+        w_reopened = await windows.start()
+        w_waiting = await windows.start()
+        for w in (w_saving, w_reopened, w_waiting):
+            for _ in range(100):
+                if w.state == "waiting":
+                    break
+                await asyncio.sleep(0.01)
+
+        w_saving.saving()
+        w_reopened.saving()
+        assert w_reopened.reopen(60) is True
+
+        await service.cancel_window(windows, w_saving.id, keep_reopened=True)
+        await service.cancel_window(windows, w_reopened.id, keep_reopened=True)
+        assert not w_saving.cancelled.is_set()
+        assert not w_reopened.cancelled.is_set()
+        # Neither saving nor reopened should even call close() when skipped.
+        assert closed_ids == []
+
+        await service.cancel_window(windows, w_waiting.id, keep_reopened=True)
+        assert w_waiting.cancelled.is_set()
+        assert closed_ids == [(w_waiting.id, True)]
+
+        await windows.close_all()
+
+    asyncio.run(exercise())
+
+
+def test_repeated_take_with_receipt_flushes_queued_releases():
+    clock = Clock()
+    clock.now = 1000.0
+    released: list[str] = []
+
+    async def exercise():
+        async def runner(window):
+            window.waiting("accounts.example.com")
+            return {"cookie": "synthetic-session"}
+
+        windows = no_display(Windows(runner, slots=2, clock=clock, on_window_release=released.append))
+        w2 = await windows.start()
+        for _ in range(100):
+            if w2.state == "signed_in":
+                break
+            await asyncio.sleep(0.01)
+
+        # Advance near w2's RESULT_TTL, then sign in and take w1 with a receipt.
+        clock.now += service.RESULT_TTL - 5
+        w1 = await windows.start()
+        for _ in range(100):
+            if w1.state == "signed_in":
+                break
+            await asyncio.sleep(0.01)
+
+        receipt = "r" * 32
+        assert windows.take_with_receipt(w1.id, receipt) == {"cookie": "synthetic-session"}
+
+        # Advance past w2's RESULT_TTL while w1's receipt (RECEIPT_TTL=30) is still valid.
+        clock.now += 6
+        assert released == []
+
+        # Repeated take_with_receipt hit on w1 must flush w2's queued release outside _guard!
+        assert windows.take_with_receipt(w1.id, receipt) == {"cookie": "synthetic-session"}
+        assert w2.id in released
+        await windows.close_all()
+
+    asyncio.run(exercise())
+
+
+def test_start_display_scrubs_secret_env_vars(tmp_path, monkeypatch):
+    env_dump = tmp_path / "env.json"
+    xvnc = tmp_path / "Xvnc"
+    xvnc.write_text(
+        f"#!{sys.executable}\nimport json, os, pathlib, socket, sys, time\n"
+        f"pathlib.Path({str(env_dump)!r}).write_text(json.dumps(dict(os.environ)))\n"
+        f"x_dir = pathlib.Path({str(tmp_path / '.X11-unix')!r}); x_dir.mkdir(parents=True, exist_ok=True)\n"
+        "display_num = sys.argv[1].lstrip(':')\n"
+        "(x_dir / f'X{display_num}').touch()\n"
+        "port = int(sys.argv[sys.argv.index('-rfbport') + 1])\n"
+        "s = socket.socket(); s.bind(('127.0.0.1', port)); s.listen(); time.sleep(30)\n"
+    )
+    xvnc.chmod(0o755)
+    monkeypatch.setattr(Windows, "x_tmp", tmp_path)
+    monkeypatch.setenv("SYNTHETIC_API_SECRET", "top-secret-value")
+    monkeypatch.setenv("XAUTHORITY", "/tmp/synthetic-xauth")
+
+    windows = Windows(waiting_until({}), xvnc=str(xvnc), vnc_base=free_port())
+    window = service.Window("w" * 24, "desktop", 0, 0.0, 10.0)
+    try:
+        windows.start_display(window)
+        captured = json.loads(env_dump.read_text())
+        assert "SYNTHETIC_API_SECRET" not in captured
+        assert "XAUTHORITY" not in captured
+        assert "PATH" in captured
+    finally:
+        windows.stop_display(window)
+
+
+def test_borrowed_display_preserves_xauthority_while_scrubbing_secrets(tmp_path, monkeypatch):
+    env_dump = tmp_path / "x11vnc-env.json"
+    x11vnc = tmp_path / "x11vnc"
+    x11vnc.write_text(
+        f"#!{sys.executable}\nimport json, os, pathlib, socket, sys, time\n"
+        f"pathlib.Path({str(env_dump)!r}).write_text(json.dumps(dict(os.environ)))\n"
+        "port = int(sys.argv[sys.argv.index('-rfbport') + 1])\n"
+        "s = socket.socket(); s.bind(('127.0.0.1', port)); s.listen(); time.sleep(30)\n"
+    )
+    x11vnc.chmod(0o755)
+    monkeypatch.setenv("SYNTHETIC_API_SECRET", "top-secret-value")
+    monkeypatch.setenv("XAUTHORITY", "/tmp/borrowed-display.auth")
+
+    windows = Windows(waiting_until({}), display=":99", x11vnc=str(x11vnc), xvnc=None, vnc_base=free_port())
+    window = service.Window("w" * 24, "desktop", 0, 0.0, 10.0)
+    try:
+        windows.start_display(window)
+        captured = json.loads(env_dump.read_text())
+        assert captured.get("XAUTHORITY") == "/tmp/borrowed-display.auth"
+        assert "SYNTHETIC_API_SECRET" not in captured
+        assert "PATH" in captured
+    finally:
+        windows.stop_display(window)
+
+
+def test_start_display_aborts_promptly_as_cancelled_when_window_cancelled(tmp_path, monkeypatch):
+    # Fake Xvnc that stays alive but never creates its X11 socket/port.
+    xvnc = tmp_path / "Xvnc"
+    xvnc.write_text(f"#!{sys.executable}\nimport time; time.sleep(30)\n")
+    xvnc.chmod(0o755)
+    monkeypatch.setattr(Windows, "x_tmp", tmp_path)
+
+    async def exercise():
+        windows = Windows(waiting_until({}), xvnc=str(xvnc), vnc_base=free_port())
+        windows.ready_wait = 10.0
+
+        async def cancel_soon():
+            while not windows._windows:
+                await asyncio.sleep(0.01)
+            w = next(iter(windows._windows.values()))
+            await asyncio.sleep(0.05)
+            w.cancelled.set()
+
+        t0 = time.monotonic()
+        canceller = asyncio.create_task(cancel_soon())
+        window = await windows.start()
+        await canceller
+        elapsed = time.monotonic() - t0
+
+        assert elapsed < 2.0
+        assert window.state == "cancelled"
+        assert window.error is None
+        assert window.procs == []
+
+    asyncio.run(exercise())

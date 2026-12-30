@@ -13,8 +13,8 @@ from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from typing import Any
-from urllib.parse import urlsplit
 
+from ..hosts import normalize_origin
 from .auth import PasskeyMode
 from .pointer import X11Pointer
 
@@ -35,15 +35,7 @@ class ObservedNavigation:
 
 
 def _browser_origin(url: str) -> str:
-    parts = urlsplit(url)
-    if parts.scheme not in {"http", "https"} or not parts.hostname or parts.username or parts.password:
-        return ""
-    host = parts.hostname
-    if ":" in host:
-        host = f"[{host}]"
-    port = parts.port
-    suffix = "" if port is None or (parts.scheme, port) in {("http", 80), ("https", 443)} else f":{port}"
-    return f"{parts.scheme}://{host}{suffix}"
+    return normalize_origin(url)
 
 
 def _navigation_timeout_ms(seconds: float) -> float:

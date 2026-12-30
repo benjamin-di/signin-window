@@ -627,3 +627,103 @@ async def test_browser_session_survives_in_flight_token_refresh(direct):
         provider.refresh_release.set()
         await refreshing
     assert manager.browser_session(cookie) == session
+
+
+def test_touch_browser_session_reuses_transaction_for_connected_and_legacy_revision(direct, tmp_path, monkeypatch):
+    import time as real_time
+
+    manager, provider = direct
+    now = [real_time.time()]
+    monkeypatch.setattr("signin_window.delegation.time.time", lambda: now[0])
+    monkeypatch.setattr("signin_window.direct.time.time", lambda: now[0])
+    cfg = replace(manager.config, browser_idle_lifetime=3600, browser_absolute_lifetime=10000)
+    short = DirectOAuthManager(cfg, tmp_path / "tx-reuse", required_groups={"example-app"})
+    cookie, session = complete(short, provider, "user-a", begin(short, provider, "user-a"))
+    legacy = short._new_cap(
+        "direct-browser",
+        "user-a",
+        {"csrf": session["csrf"], "generation": short.revision("user-a")},
+    )
+
+    seen_db_args = []
+    real_account = short._account
+
+    def spy_account(owner, *, db=None):
+        seen_db_args.append(db is not None)
+        return real_account(owner, db=db)
+
+    monkeypatch.setattr(short, "_account", spy_account)
+
+    now[0] += 1000
+    assert short.touch_browser_session(cookie) == 3600
+    assert seen_db_args == [True]
+
+    seen_db_args.clear()
+    now[0] -= 700  # keep legacy cookie unexpired (now=t+300)
+    assert short.touch_browser_session(legacy) is None
+    assert seen_db_args == [True, True]
+
+
+def test_direct_sqlite_write_contention_translates_to_oauth_busy(direct, monkeypatch):
+    import sqlite3
+
+    manager, provider = direct
+    cookie, _ = complete(manager, provider, "user-a", begin(manager, provider, "user-a"))
+
+    real_connect = sqlite3.connect
+
+    def short_timeout_connect(*args, **kwargs):
+        kwargs["timeout"] = 0.05
+        return real_connect(*args, **kwargs)
+
+    monkeypatch.setattr("signin_window.delegation.sqlite3.connect", short_timeout_connect)
+
+    locker = real_connect(manager.path, isolation_level=None)
+    try:
+        locker.execute("BEGIN IMMEDIATE")
+        with pytest.raises(OAuthError, match=r"^oauth_busy$"):
+            manager.touch_browser_session(cookie)
+        with pytest.raises(OAuthError, match=r"^oauth_busy$"):
+            manager.browser_session(cookie)
+    finally:
+        locker.execute("ROLLBACK")
+        locker.close()
+
+
+def test_touch_browser_session_preserves_one_arg_subclass_overrides(direct, tmp_path, monkeypatch):
+    import time as real_time
+
+    manager, provider = direct
+    now = [real_time.time()]
+    monkeypatch.setattr("signin_window.delegation.time.time", lambda: now[0])
+    monkeypatch.setattr("signin_window.direct.time.time", lambda: now[0])
+
+    calls: list[tuple[str, str]] = []
+
+    class CustomDirectOAuthManager(DirectOAuthManager):
+        def connected(self, owner):
+            calls.append(("connected", owner))
+            return super().connected(owner)
+
+        def revision(self, owner):
+            calls.append(("revision", owner))
+            return super().revision(owner)
+
+    cfg = replace(manager.config, browser_idle_lifetime=3600, browser_absolute_lifetime=10000)
+    custom = CustomDirectOAuthManager(cfg, tmp_path / "custom-sub", required_groups={"example-app"})
+    cookie, session = complete(custom, provider, "user-a", begin(custom, provider, "user-a"))
+    legacy = custom._new_cap(
+        "direct-browser",
+        "user-a",
+        {"csrf": session["csrf"], "generation": custom.revision("user-a")},
+    )
+    calls.clear()
+
+    now[0] += 1000
+    assert custom.touch_browser_session(cookie) == 3600
+    assert ("connected", "user-a") in calls
+
+    calls.clear()
+    now[0] -= 700
+    assert custom.touch_browser_session(legacy) is None
+    assert calls == [("revision", "user-a"), ("connected", "user-a")]

@@ -154,16 +154,18 @@ def test_a_kept_child_that_ended_before_its_acknowledgement_is_judged_by_how_it_
     """,
     )
     w = window()
-    readline = asyncio.StreamReader.readline
+    readuntil = asyncio.StreamReader.readuntil
 
-    async def late(reader):  # a busy parent: by the time it reads a line, the child and its pipe are gone
-        line = await readline(reader)
+    async def late(
+        reader, separator=b"\n"
+    ):  # a busy parent: by the time it reads a line, the child and its pipe are gone
+        line = await readuntil(reader, separator)
         while running(w.procs[0].pid):
             await asyncio.sleep(0.01)
         await asyncio.sleep(0.05)
         return line
 
-    monkeypatch.setattr(asyncio.StreamReader, "readline", late)
+    monkeypatch.setattr(asyncio.StreamReader, "readuntil", late)
     if exit_code:
         with pytest.raises(WindowFailed):
             asyncio.run(run_child(w, argv, kept=True))
@@ -254,3 +256,32 @@ def test_cancellation_waits_for_the_owned_child_to_restore_before_returning(tmp_
         assert restored.read_text() == "restored"
 
     asyncio.run(scenario())
+
+
+def test_oversized_non_protocol_stdout_line_is_ignored_and_session_succeeds(tmp_path):
+    argv = child(
+        tmp_path,
+        f"""
+        import json, sys
+        sys.stdout.write("x" * (1024 * 1024 + 5000) + "\\n")
+        sys.stdout.flush()
+        print({PREFIX!r} + json.dumps({{"state": "signed_in", "cookies": ["ok"]}}), flush=True)
+        """,
+    )
+    session = asyncio.run(run_child(window(), argv))
+    assert session == {"cookies": ["ok"]}
+
+
+@pytest.mark.parametrize("leading", ["   ", "\u00a0\u3000"])
+def test_oversized_protocol_stdout_line_raises_window_failed(tmp_path, leading):
+    argv = child(
+        tmp_path,
+        f"""
+        import sys
+        blob = "a" * (1024 * 1024 + 5000)
+        sys.stdout.write({leading!r} + {PREFIX!r} + '{{"state":"signed_in","blob":"' + blob + '"}}' + "\\n")
+        sys.stdout.flush()
+        """,
+    )
+    with pytest.raises(WindowFailed, match="line_too_long"):
+        asyncio.run(run_child(window(), argv))

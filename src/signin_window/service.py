@@ -81,6 +81,19 @@ class Busy(Exception):
     """Every window slot is in use."""
 
 
+class _DisplayCancelled(Exception):
+    """The window was cancelled while its display or VNC server was starting."""
+
+
+_DISPLAY_ENV_KEYS = ("PATH", "HOME", "TMPDIR", "XDG_RUNTIME_DIR", "LANG", "LC_ALL")
+
+
+def _display_env(*, include_xauthority: bool = False) -> dict[str, str]:
+    """Minimal environment for X/VNC processes so server secrets never leak into /proc/<pid>/environ."""
+    keys = _DISPLAY_ENV_KEYS + (("XAUTHORITY",) if include_xauthority else ())
+    return {key: os.environ[key] for key in keys if key in os.environ}
+
+
 @dataclass
 class Window:
     """One sign-in window. Runners use ``env``, ``temp_profile``, ``waiting``, ``saving``, ``reopen``, ``at``,
@@ -154,6 +167,13 @@ class Window:
     def waiting(self, host: str = "") -> None:
         """The sign-in page is up: the live view opens."""
         with self._guard:
+            if (
+                self.cancelled.is_set()
+                or self.ended_at is not None
+                or self._outcome is not None
+                or self._shutting_down.is_set()
+            ):
+                return
             if host:
                 self.host = str(host)[:100]
             if self.state == "starting":
@@ -163,6 +183,13 @@ class Window:
         """The person has signed in; the runner is now keeping the session. The live view closes, and closing the
         window no longer interrupts the runner (the sign-in is done)."""
         with self._guard:
+            if (
+                self.cancelled.is_set()
+                or self.ended_at is not None
+                or self._outcome is not None
+                or self._shutting_down.is_set()
+            ):
+                return
             if self.state in ("starting", "waiting"):
                 self.saving_at = time.monotonic()
                 self.reopened = False
@@ -361,6 +388,9 @@ class Windows:
         async def _startup_display() -> None:
             try:
                 await asyncio.to_thread(self.start_display, window)
+            except _DisplayCancelled:
+                await self._end_async(window, "cancelled")
+                return
             except BaseException:
                 await self._end_async(window, "failed", "display")
                 raise
@@ -417,6 +447,8 @@ class Windows:
     ) -> tuple[Window | None, bool]:
         """A new window in a free slot, or None and whether an older window of ``key`` is giving one up."""
         with self._guard:
+            if self._shutting_down.is_set():
+                return None, False
             self._reap()
             if key is not None and self._turns.get(key) is not turn:
                 return None, False  # a newer start for this key came meanwhile: leave its window alone
@@ -453,8 +485,9 @@ class Windows:
 
     def watching(self, window: Window) -> bool:
         """Whether the live view may go on; a live view that is open counts as following the window."""
-        self._follow(window)
-        return window.state == VIEWABLE
+        with self._guard:
+            self._follow(window)
+            return window.state == VIEWABLE
 
     def take(self, window_id: str) -> dict[str, Any] | None:
         """The handed-over session, once; the window is ``closed`` after that."""
@@ -476,15 +509,24 @@ class Windows:
         Call it on the event loop, like ``build_app`` does, so that two requests cannot interleave."""
         if not isinstance(receipt, str) or not RECEIPT.match(receipt):
             raise ValueError("receipt")
+        hit = False
+        cached: dict[str, Any] | None = None
         with self._guard:
             self._reap()
             window = self._windows.get(window_id)
             if window is not None and window._taken is not None:
-                return window._taken[1] if hmac.compare_digest(window._taken[0], receipt) else None
+                hit = True
+                cached = window._taken[1] if hmac.compare_digest(window._taken[0], receipt) else None
+        if hit:
+            self._flush_releases()
+            return cached
         result = self.take(window_id)
-        if window is not None and result is not None:
+        if result is not None:
             with self._guard:
-                window._taken = (receipt, result, self._clock())
+                current = self._windows.get(window_id)
+                if current is window and current is not None and current.state == "closed" and current._taken is None:
+                    current._taken = (receipt, result, self._clock())
+        self._flush_releases()
         return result
 
     async def close(self, window_id: str, *, cancel_only: bool = False) -> None:
@@ -516,18 +558,39 @@ class Windows:
     async def close_all(self) -> None:
         with self._guard:
             self._shutting_down.set()
-        for window_id in list(self._windows):
-            await self.close(window_id)
-        with self._guard:
-            saving = [w for w in self._windows.values() if w.state == "saving" and w.task is not None]
-        if saving:
-            by_task = {w.task: w for w in saving if w.task is not None}
-            tasks = list(by_task)
-            _, pending = await asyncio.wait(tasks, timeout=self.save_seconds)
+            window_ids = list(self._windows)
+
+        stop_enforcer = asyncio.Event()
+        fallback_at = time.monotonic()
+
+        async def _enforce_save_deadlines() -> None:
+            while not stop_enforcer.is_set():
+                now = time.monotonic()
+                next_wake: float | None = None
+                with self._guard:
+                    for w in self._windows.values():
+                        if w.state == "saving" and w.ended_at is None and not w.cancelled.is_set():
+                            deadline = (w.saving_at if w.saving_at is not None else fallback_at) + self.save_seconds
+                            if now >= deadline:
+                                self._cancel(w)
+                            elif next_wake is None or deadline < next_wake:
+                                next_wake = deadline
+                delay = 0.05 if next_wake is None else max(0.01, min(0.05, next_wake - now))
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(stop_enforcer.wait(), timeout=delay)
+
+        enforcer = asyncio.create_task(_enforce_save_deadlines())
+        try:
+            if window_ids:
+                await asyncio.gather(*(self.close(window_id) for window_id in window_ids))
             with self._guard:
-                for task in pending:
-                    self._cancel(by_task[task])
-            await asyncio.gather(*tasks, return_exceptions=True)
+                saving_tasks = [w.task for w in self._windows.values() if w.state == "saving" and w.task is not None]
+            if saving_tasks:
+                await asyncio.gather(*saving_tasks, return_exceptions=True)
+        finally:
+            stop_enforcer.set()
+            with contextlib.suppress(asyncio.CancelledError):
+                await enforcer
         while self._cleanup_tasks:
             await asyncio.gather(*(asyncio.shield(t) for t in list(self._cleanup_tasks)), return_exceptions=True)
         while True:
@@ -751,6 +814,8 @@ class Windows:
     def start_display(self, window: Window) -> None:
         """Start the window's display and its VNC server on a display number and port that are free now (another
         window's, or one a just-ended window has not released yet, are skipped), and wait until both are ready."""
+        if window.cancelled.is_set():
+            raise _DisplayCancelled()
         with self._guard:
             others = [w for w in self._windows.values() if w is not window and w.ended_at is None]
             window.display_number = (
@@ -774,6 +839,7 @@ class Windows:
                 _xvnc_args(self.xvnc, window.display, width, height, window.vnc_port),
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
+                env=_display_env(),
             )
         )
         self._wait(
@@ -789,6 +855,7 @@ class Windows:
                 [self.xvfb, window.display, "-screen", "0", f"{width}x{height}x24", "-nolisten", "tcp"],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
+                env=_display_env(),
             )
         )
         self._wait(lambda: (self.x_tmp / ".X11-unix" / f"X{window.display_number}").exists(), window, "Xvfb")
@@ -802,6 +869,7 @@ class Windows:
                  "-forever", "-shared", "-quiet", "-noxdamage"],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
+                env=_display_env(include_xauthority=self.display is not None),
             )
         )  # fmt: skip
         self._wait(lambda: _listening(window.vnc_port), window, "x11vnc")
@@ -809,6 +877,8 @@ class Windows:
     def _wait(self, ready: Callable[[], bool], window: Window, what: str) -> None:
         deadline = time.monotonic() + self.ready_wait
         while not ready():
+            if window.cancelled.is_set():
+                raise _DisplayCancelled()
             if any(proc.poll() is not None for proc in window.procs) or time.monotonic() > deadline:
                 raise RuntimeError(f"{what} did not start")
             time.sleep(0.05)
@@ -1138,9 +1208,11 @@ def build_app(
 
 async def cancel_window(windows: Windows, window_id: str, *, keep_reopened: bool = False) -> None:
     """Cancel a window that is still open; with ``keep_reopened``, not one that signed in before and was reopened."""
-    window = windows._windows.get(window_id)
-    if keep_reopened and window is not None and window.reopened:
-        return
+    with windows._guard:
+        window = windows._windows.get(window_id)
+        if window is None or window.state not in ("starting", "waiting") or (keep_reopened and window.reopened):
+            return
+        windows._cancel(window)
     await windows.close(window_id, cancel_only=True)
 
 

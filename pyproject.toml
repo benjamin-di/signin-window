@@ -1,6 +1,6 @@
 [project]
 name = "signin-window"
-version = "1.2.2"
+version = "1.2.4"
 description = "Self-hosted browser sign-in for MCP servers and Python apps. Let people sign in from their phone or desktop through an expiring link."
 readme = "README.md"
 license = "MIT"

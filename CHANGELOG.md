@@ -1,5 +1,34 @@
 # Changelog
 
+## [1.2.4] - 2026-12-30
+
+### Fixed
+
+- Use RFC 5737 documentation IP and short synthetic credential fixtures in `tests/test_hosts.py` so public mirror exports pass automated hygiene checks cleanly.
+
+### Upgrade
+
+- Action required: none.
+- Rollback: compatible with v1.2.3 and v1.2.2. Library code is unchanged from v1.2.3.
+
+## [1.2.3] - 2026-12-30
+
+### Changed
+
+- `LoginClient` and `BrowserAuth` now disable ambient proxy environment inheritance by default (`trust_env=False`). Callers that intentionally route sign-in or OIDC requests through `HTTP_PROXY`/`HTTPS_PROXY` can opt in with `trust_env=True`.
+
+### Fixed
+
+- Relay lifecycle and teardown: keep expiring, replaced, or evicted links with active or in-flight work tracked until settled, bound and deduplicate background retirement workers and their queue with failure-safe thread startup, avoid spawning threads for idle expired links, and prune stale hourly quota keys without losing admission accounting.
+- Window service and child I/O: guard window allocation and state transitions against shutdown and cancellation, enforce per-window monotonic `save_seconds` deadlines concurrently in `close_all()`, keep `cancel_window(keep_reopened=True)` atomic while preserving `Windows.close()` overrides, guard `watching()`, flush pending window releases on all `take_with_receipt()` paths, scrub server secrets from display subprocess environments while preserving `XAUTHORITY` for borrowed displays, abort display startup promptly on cancellation, and drain oversized child stdout lines without uncaught `ValueError`.
+- OAuth and OIDC persistence: classify SQLite busy/locked contention as `oauth_busy` across read and transaction boundaries while keeping schema or corruption failures fail-closed, reuse active write transactions in `DirectOAuthManager.touch_browser_session()` while preserving 1-arg `connected()`/`revision()` subclass overrides, commit callback and disconnect mutations atomically with post-exchange revocation outside the owner lock, propagate `BaseException` after recording refresh uncertainty, validate OIDC metadata on cold callbacks, and offload `BrowserStore` SQLite I/O off the ASGI event loop with atomic session rotation.
+- URL/host hygiene and automation contracts: share IPv6-safe `hosts.normalize_origin()`, reject control/whitespace characters and malformed dotted-numeric IPv4 literals in `proxy_hosts()` and `host_resolver_rules()`, enforce tile-count/bounds and operational-exception handling in `RecaptchaImageSelectSolver.solve()`, and handle vanished or zombie browser processes in `OwnedBrowserProcess.capture()`.
+
+### Upgrade
+
+- Action required: none.
+- Rollback: compatible with v1.2.2. No state or configuration schema changes; callers relying on ambient `HTTP_PROXY`/`HTTPS_PROXY` variables for `LoginClient` or `BrowserAuth` can pass `trust_env=True`.
+
 ## [1.2.2] - 2026-12-26
 
 ### Changed

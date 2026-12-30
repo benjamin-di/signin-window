@@ -1213,3 +1213,141 @@ def test_return_policy_cannot_expand_beyond_local_pages(tmp_path, target):
         auth.middleware(Starlette(routes=auth.routes())), base_url=config.public_url, follow_redirects=False
     ) as client:
         assert sign_in(provider, client, "?" + urlencode({"next": target})).headers["location"] == "/"
+
+
+def test_browser_auth_disables_proxy_trust_env_by_default_and_supports_opt_in(system):
+    auth, _, _ = system
+    assert auth.trust_env is False
+    assert auth.client.client_kwargs.get("trust_env") is False
+
+    opt_in = BrowserAuth(auth.config, trust_env=True)
+    assert opt_in.trust_env is True
+    assert opt_in.client.client_kwargs.get("trust_env") is True
+
+
+@pytest.mark.parametrize(
+    "tamper_meta",
+    [
+        {"token_endpoint": "http://identity.example.com/token"},
+        {"issuer": "https://other.example.com"},
+    ],
+)
+def test_cold_browser_auth_rejects_untrusted_metadata_in_callback(tmp_path, tamper_meta):
+    import httpx2
+
+    provider = Provider()
+    config = OIDCConfig(
+        provider.issuer, "example-app", "https://app.example.com", tmp_path / "browser", required_group="example-users"
+    )
+    auth1 = BrowserAuth(config, transport=provider.transport())
+    app1 = auth1.middleware(Starlette(routes=auth1.routes()))
+    with TestClient(app1, base_url=config.public_url, follow_redirects=False) as client1:
+        start = client1.get("/connections/login")
+        assert start.status_code == 302
+        callback_path = path(provider.authorize(start.headers["location"]))
+        cookies = dict(client1.cookies)
+
+    token_posts = []
+    base_transport = provider.transport()
+
+    async def tampered_handler(request):
+        if request.url.path == "/.well-known/openid-configuration":
+            response = await base_transport.handle_async_request(request)
+            import json
+
+            body = json.loads(response.content)
+            body.update(tamper_meta)
+            return httpx2.Response(200, json=body)
+        if request.url.path == "/token":
+            token_posts.append(str(request.url))
+        return await base_transport.handle_async_request(request)
+
+    cold_auth = BrowserAuth(config, transport=httpx2.MockTransport(tampered_handler))
+    app2 = cold_auth.middleware(Starlette(routes=cold_auth.routes()))
+    with TestClient(app2, base_url=config.public_url, follow_redirects=False, cookies=cookies) as client2:
+        resp = client2.get(callback_path)
+        assert resp.status_code == 403
+    assert token_posts == []
+
+
+@pytest.mark.asyncio
+async def test_browser_store_sql_lock_does_not_stall_event_loop(tmp_path):
+    import asyncio
+    import sqlite3
+    import threading
+
+    import httpx2
+
+    provider = Provider()
+    config = OIDCConfig(
+        provider.issuer, "example-app", "https://app.example.com", tmp_path / "browser", required_group="example-users"
+    )
+    auth = BrowserAuth(config, transport=provider.transport())
+    sid = secrets.token_urlsafe(32)
+    auth.store.save(
+        sid,
+        {
+            "issuer": provider.issuer,
+            "sub": "subject-one",
+            "groups": ["example-users"],
+            "name": "Example One",
+            "expires": time.time() + 3600,
+            "claims": {"person_id": "first"},
+        },
+    )
+
+    async def status(request):
+        return JSONResponse({"ok": True})
+
+    app = auth.middleware(Starlette(routes=[*auth.routes(), Route("/connections/status", status)]))
+
+    locked = threading.Event()
+
+    def hold_lock():
+        conn = sqlite3.connect(auth.store.path, isolation_level=None)
+        try:
+            conn.execute("BEGIN EXCLUSIVE")
+            locked.set()
+            time.sleep(0.15)
+        finally:
+            conn.execute("ROLLBACK")
+            conn.close()
+
+    holder = threading.Thread(target=hold_lock)
+    holder.start()
+    assert await asyncio.to_thread(locked.wait, 2)
+    try:
+        async with httpx2.AsyncClient(
+            transport=httpx2.ASGITransport(app=app),
+            base_url=config.public_url,
+            cookies={auth.cookie: sid},
+        ) as client:
+            t0 = time.monotonic()
+            req_task = asyncio.create_task(client.get("/connections/status"))
+            timer_task = asyncio.create_task(asyncio.sleep(0.005))
+            await timer_task
+            timer_elapsed = time.monotonic() - t0
+            assert timer_elapsed < 0.06, f"event loop stalled for {timer_elapsed:.3f}s"
+            resp = await req_task
+            assert resp.status_code == 200
+    finally:
+        holder.join(2)
+
+
+def test_commit_session_rotation_is_atomic(tmp_path):
+    store = BrowserStore(tmp_path / "browser")
+    old_sid = secrets.token_urlsafe(32)
+    original = {"issuer": "https://id.example.com", "sub": "u1", "expires": time.time() + 3600}
+    assert store.save_if_not_revoked(old_sid, original)
+    stored_original = store.load(old_sid)
+
+    oversized = {**stored_original, "blob": "x" * 70000}
+    with pytest.raises(ValueError, match="exceeds its bounds"):
+        store.commit_session(old_sid, stored_original, oversized)
+    assert store.load(old_sid) == stored_original
+
+    updated = {**stored_original, "name": "Rotated"}
+    saved, new_sid = store.commit_session(old_sid, stored_original, updated)
+    assert saved is True and new_sid != old_sid
+    assert store.load(old_sid) == {}
+    assert store.load(new_sid)["name"] == "Rotated"

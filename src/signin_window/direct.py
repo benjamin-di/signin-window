@@ -10,10 +10,11 @@ from __future__ import annotations
 import hmac
 import re
 import secrets
+import sqlite3
 import time
 from contextlib import contextmanager
 
-from .delegation import OAuthError, OAuthManager, _hash, _owner
+from .delegation import OAuthError, OAuthManager, _hash, _is_sqlite_busy, _owner
 
 MAX_BROWSER_SESSIONS = 10
 
@@ -86,14 +87,19 @@ class DirectOAuthManager(OAuthManager):
         with self._db() as conn:
             return self._metadata_value(conn, "session-epoch:" + owner) or 0
 
+    def _is_default_method(self, name: str) -> bool:
+        return name not in self.__dict__ and getattr(type(self), name) is getattr(OAuthManager, name)
+
     def _session_epoch_matches(self, owner, session, *, db=None):
         if "session_epoch" in session:
             return type(session["session_epoch"]) is int and session["session_epoch"] == self._session_epoch(
                 owner, db=db
             )
+        if db is not None and self._is_default_method("revision"):
+            return session.get("generation") == self._revision(owner, db=db)
         return session.get("generation") == self.revision(owner)
 
-    def _clear(self, account):
+    def _clear(self, account, *, db=None):
         # Called while the inherited per-owner lock is held. Commit the barrier,
         # disconnected account, and capability cleanup atomically so a failed
         # cleanup leaves the grant available for retry and provider revocation.
@@ -102,14 +108,21 @@ class DirectOAuthManager(OAuthManager):
         except OAuthError:
             token = None
         account.update(generation=str(int(account["generation"]) + 1), status="disconnected")
-        with self._db() as db:
-            self._store_sequence(db, "owner:" + account["owner"], self._advance(db))
-            self._store_sequence(db, "session-epoch:" + account["owner"], self._advance(db))
-            self._save(account, db=db)
-            db.execute(
+
+        def clear(conn):
+            self._store_sequence(conn, "owner:" + account["owner"], self._advance(conn))
+            self._store_sequence(conn, "session-epoch:" + account["owner"], self._advance(conn))
+            self._save(account, db=conn)
+            conn.execute(
                 "DELETE FROM capabilities WHERE owner=? AND kind IN ('state', 'direct-browser')",
                 (account["owner"],),
             )
+
+        if db is not None:
+            clear(db)
+            return token
+        with self._db() as conn:
+            clear(conn)
         return token
 
     def new_browser(self):
@@ -121,7 +134,9 @@ class DirectOAuthManager(OAuthManager):
     def browser_session(self, cookie):
         try:
             owner, session = self._cap("direct-browser", cookie)
-        except OAuthError:
+        except OAuthError as exc:
+            if exc.code == "oauth_busy":
+                raise
             _, session = self._cap("direct-entry", cookie)
             return {"owner": None, "csrf": session["csrf"]}
         absolute_expires = session.get("absolute_expires")
@@ -163,7 +178,9 @@ class DirectOAuthManager(OAuthManager):
                 absolute_expires = session.get("absolute_expires")
                 if (
                     not self._session_epoch_matches(owner, session, db=db)
-                    or not self.connected(owner)
+                    or not (
+                        self._connected(owner, db=db) if self._is_default_method("connected") else self.connected(owner)
+                    )
                     or (absolute_expires is not None and absolute_expires <= now)
                 ):
                     raise OAuthError("oauth_connection_invalid")
@@ -340,9 +357,13 @@ class DirectOAuthManager(OAuthManager):
                     self._store_sequence(db, "owner:" + owner, self._advance(db))
                     self._save(account, grant, db=db)
                 return authenticated, {"owner": owner, "csrf": csrf}
-        except Exception:
+        except Exception as exc:
             if token is not None:
                 self._revoke(token)
+            if isinstance(exc, OAuthError) and exc.code == "oauth_busy":
+                raise
+            if isinstance(exc, sqlite3.Error) and _is_sqlite_busy(exc):
+                raise OAuthError("oauth_busy") from None
             raise OAuthError() from None
 
     @contextmanager

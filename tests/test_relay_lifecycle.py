@@ -1331,3 +1331,361 @@ def test_drain_and_purge_fences_saving_link_that_fails_so_it_cannot_start_a_wind
     assert link._drain_fences == 0
     assert relay.is_draining("alice") is False
     assert relay.snapshot("alice").active == ()
+
+
+# ---------------------------------------------------------------------------
+# Slice 1: In-flight visibility, bounded retirement, and _made quota pruning
+# ---------------------------------------------------------------------------
+
+
+def test_expiring_waiting_link_that_moved_to_saving_stays_visible_and_blocks_replace():
+    """Expiring a waiting link whose backend moved to saving keeps it visible immediately and blocks replace."""
+    backend = ControlledBackend()
+    close_started = threading.Event()
+    release_close = threading.Event()
+
+    def slow_close(window_id: str, cancel_only: bool) -> None:
+        close_started.set()
+        release_close.wait(timeout=5)
+        # Backend had already moved to saving before cancel_only arrived.
+
+    backend.on_close = slow_close
+    relay, _, clock = make_relay(backend=backend, link_ttl=60, links_per_hour=4)
+    link = relay.create("alice")
+    win_id = open_window(relay, link)
+    backend.states[win_id] = {"state": "saving", "host": "accounts.example.com"}
+
+    # Expire while link.state is still "waiting" locally.
+    clock.now += 61.0
+    snap = relay.snapshot("alice")
+    assert snap.active == ()
+    assert snap.retired == (link,)
+
+    # replace() must see the retired link and block/preserve it as saving once close finishes.
+    replace_res: list[ReplaceResult] = []
+    replacer = threading.Thread(target=lambda: replace_res.append(relay.replace("alice")))
+    replacer.start()
+    assert close_started.wait(timeout=5)
+    release_close.set()
+    replacer.join(timeout=5)
+
+    assert len(replace_res) == 1
+    assert replace_res[0].outcome == "saving"
+    assert replace_res[0].preserved is link
+    assert link.state == "saving"
+
+    # Once backend finishes, tick() settles it out of _retired.
+    backend.states[win_id] = {"state": "connected", "host": "accounts.example.com"}
+    clock.now += 2.0
+    relay.tick()
+    assert link.state == "connected"
+    assert relay.snapshot("alice").retired == ()
+
+
+def test_expiring_link_mid_on_ended_hook_stays_visible_and_cleans_up_without_lifespan():
+    """Expiring a link mid-on_ended (after window_id cleared) keeps it visible, blocks replace, and frees max_links."""
+    in_hook = threading.Event()
+    release_hook = threading.Event()
+
+    def on_ended(_link: Link, _window: dict[str, Any]) -> str:
+        in_hook.set()
+        assert release_hook.wait(timeout=5)
+        return "connected"
+
+    # Case 1: with capacity available for replace(), replace() sees the in-flight retired link and returns completed.
+    relay, backend, clock = make_relay(
+        link_ttl=60,
+        max_links=2,
+        links_per_hour=4,
+        on_ended=on_ended,
+    )
+    link = relay.create("alice")
+    win_id = open_window(relay, link)
+    backend.states[win_id] = {"state": "connected", "host": "accounts.example.com"}
+
+    advancer = threading.Thread(target=relay.advance, args=(link,))
+    advancer.start()
+    assert in_hook.wait(timeout=5)
+    # window_id is already None during on_ended!
+    assert link.window_id is None
+
+    # Expire while hook is still running.
+    clock.now += 61.0
+    snap = relay.snapshot("alice")
+    assert snap.active == ()
+    assert snap.retired == (link,)
+
+    # replace() must see the retired link in-flight and return completed once hook finishes.
+    replace_res: list[ReplaceResult] = []
+    replacer = threading.Thread(target=lambda: replace_res.append(relay.replace("alice")))
+    replacer.start()
+    assert _wait_until(lambda: relay.is_draining("alice"))
+
+    release_hook.set()
+    advancer.join(timeout=5)
+    replacer.join(timeout=5)
+
+    assert len(replace_res) == 1
+    assert replace_res[0].outcome == "completed"
+    assert replace_res[0].preserved is link
+    assert link.state == "connected"
+    assert relay.snapshot("alice").retired == ()
+
+    # Case 2: with max_links=1 and no lifespan calling tick(), hook exit immediately frees _retired and max_links.
+    in_hook.clear()
+    release_hook.clear()
+    relay1, backend1, clock1 = make_relay(
+        link_ttl=60,
+        max_links=1,
+        links_per_hour=4,
+        on_ended=on_ended,
+    )
+    link1 = relay1.create("alice")
+    win1 = open_window(relay1, link1)
+    backend1.states[win1] = {"state": "connected", "host": "accounts.example.com"}
+
+    advancer1 = threading.Thread(target=relay1.advance, args=(link1,))
+    advancer1.start()
+    assert in_hook.wait(timeout=5)
+    assert link1.window_id is None
+
+    clock1.now += 61.0
+    assert relay1.snapshot("alice").retired == (link1,)
+    with pytest.raises(LinkLimited):
+        relay1.create("bob")
+
+    release_hook.set()
+    advancer1.join(timeout=5)
+    assert relay1.snapshot("alice").retired == ()
+    fresh = relay1.create("bob")
+    assert fresh.key == "bob"
+
+
+def test_idle_expired_links_spawn_zero_retirement_threads_and_prune_made_safely(monkeypatch):
+    """Idle expired links spawn no threads; stale _made keys are pruned without losing links_per_hour=1 accounting."""
+    relay, _, clock = make_relay(link_ttl=60, links_per_hour=1, max_links=5)
+
+    spawned: list[threading.Thread] = []
+    orig_start = threading.Thread.start
+
+    def spy_start(self_thread: threading.Thread) -> None:
+        spawned.append(self_thread)
+        orig_start(self_thread)
+
+    monkeypatch.setattr(threading.Thread, "start", spy_start)
+
+    # Create an idle link for bob, then expire it past 1 hour so _made["bob"] is pruned.
+    bob = relay.create("bob")
+    assert bob.window_id is None
+    clock.now += 3601.0
+    assert relay.snapshot("bob").links == ()
+    assert "bob" not in relay._made
+    assert spawned == []
+
+    # Now create a link for alice with links_per_hour=1 while _expire() runs inside _create_locked().
+    # A second create for alice immediately after must raise LinkLimited (not lose quota accounting).
+    alice = relay.create("alice")
+    assert alice.key == "alice"
+    with pytest.raises(LinkLimited):
+        relay.create("alice")
+    assert spawned == []
+
+
+def test_create_replacement_and_eviction_of_in_flight_link_preserves_visibility():
+    """Replacing or evicting a link with in-flight start/hook work tracks it in _retired until settled."""
+    in_hook = threading.Event()
+    release_hook = threading.Event()
+
+    def on_ended(_link: Link, _window: dict[str, Any]) -> str:
+        in_hook.set()
+        assert release_hook.wait(timeout=5)
+        return "connected"
+
+    relay, backend, _ = make_relay(max_links=2, links_per_hour=4, on_ended=on_ended)
+    link1 = relay.create("alice")
+    win1 = open_window(relay, link1)
+    backend.states[win1] = {"state": "connected", "host": "accounts.example.com"}
+
+    advancer = threading.Thread(target=relay.advance, args=(link1,))
+    advancer.start()
+    assert in_hook.wait(timeout=5)
+    assert link1.window_id is None
+
+    # Replace alice's link while link1 is mid-hook (window_id is already None).
+    link2 = relay.create("alice")
+    assert link2.id != link1.id
+    snap = relay.snapshot("alice")
+    assert snap.active == (link2,)
+    assert snap.retired == (link1,)
+
+    release_hook.set()
+    advancer.join(timeout=5)
+    assert link1.state == "connected"
+    assert relay.snapshot("alice").retired == ()
+
+    # Now test max_links eviction of an in-flight start() (before window_id is assigned).
+    in_start = threading.Event()
+    release_start = threading.Event()
+    orig_start = backend.start
+
+    def slow_start(layout: str = "desktop", **params: Any) -> dict[str, Any]:
+        if params.get("slow"):
+            in_start.set()
+            assert release_start.wait(timeout=5)
+        return orig_start(layout, **params)
+
+    backend.start = slow_start  # type: ignore[method-assign]
+    evict_relay, _, _ = make_relay(backend=backend, max_links=1, links_per_hour=4)
+    slow_link = evict_relay.create("alice", params={"slow": True})
+    starter = threading.Thread(target=evict_relay.start, args=(slow_link, "desktop"))
+    starter.start()
+    assert in_start.wait(timeout=5)
+    assert slow_link.window_id is None
+
+    # Creating bob evicts slow_link via max_links=1; slow_link must stay in _retired while start() is in flight.
+    evict_relay.create("bob")
+    assert evict_relay.snapshot("alice").retired == (slow_link,)
+
+    release_start.set()
+    starter.join(timeout=5)
+    assert _wait_until(lambda: evict_relay.snapshot("alice").retired == ())
+    assert slow_link.window_id is None
+
+
+def test_retirement_queue_drops_settled_entries_and_stays_bounded_when_workers_blocked():
+    """Foreground reconciliation removes settled entries from _retire_queue even while all workers are blocked."""
+    blocked_ids: set[str] = set()
+    all_workers_blocked = threading.Event()
+    release_workers = threading.Event()
+    blocked_count = 0
+    guard = threading.Lock()
+
+    backend = ControlledBackend()
+
+    def on_close(window_id: str, cancel_only: bool) -> None:
+        nonlocal blocked_count
+        if window_id in blocked_ids:
+            with guard:
+                blocked_count += 1
+                if blocked_count == 4:
+                    all_workers_blocked.set()
+            assert release_workers.wait(timeout=5)
+        cur = backend.states.get(window_id, {}).get("state")
+        if cur in ("starting", "waiting"):
+            backend.states[window_id] = {"state": "cancelled"}
+
+    backend.on_close = on_close
+    relay, _, _ = make_relay(backend=backend, max_links=5, links_per_hour=100)
+
+    # Saturate all 4 background retirement workers with blocked windows.
+    for i in range(4):
+        link = relay.create(f"blocked-{i}")
+        win = open_window(relay, link)
+        blocked_ids.add(win)
+        relay.create(f"blocked-{i}")  # retires the opened link onto a worker
+    assert all_workers_blocked.wait(timeout=5)
+    assert len(relay._retired) == 4
+    # Drop the 4 idle replacement links so 1 slot remains for repeated foreground replacement + tick.
+    for i in range(4):
+        for active in relay.links(f"blocked-{i}"):
+            relay.cancel(active)
+    relay._links.clear()
+
+    # Repeatedly replace a 5th active link and settle it via foreground tick() while all 4 workers stay blocked.
+    for _ in range(20):
+        link = relay.create("churn")
+        open_window(relay, link)
+        relay.create("churn")
+        relay.tick()
+        with relay._retire_cond:
+            assert len(relay._retire_queue) == 0
+
+    assert len(relay._retired) == 4
+    release_workers.set()
+    assert _wait_until(lambda: len(relay._retired) == 0)
+    with relay._retire_cond:
+        assert len(relay._retire_queue) == 0
+
+
+def test_retirement_worker_accounting_recovers_after_thread_start_failure(monkeypatch):
+    """A failed Thread.start() is non-fatal, restores _retire_workers, and recovers on later retirements."""
+    relay, _, _ = make_relay(max_links=4, links_per_hour=20)
+    relay._retire_max_workers = 1
+
+    orig_start = threading.Thread.start
+    fail_once = {"remaining": 1}
+
+    def flaky_start(self_thread: threading.Thread) -> None:
+        if fail_once["remaining"] > 0:
+            fail_once["remaining"] -= 1
+            raise RuntimeError("simulated thread start failure")
+        orig_start(self_thread)
+
+    monkeypatch.setattr(threading.Thread, "start", flaky_start)
+
+    first = relay.create("alice")
+    open_window(relay, first)
+    second = relay.create("alice")
+    assert second.id != first.id
+    with relay._retire_cond:
+        assert relay._retire_workers == 0
+
+    # Foreground tick reconciles the first link cleanly.
+    relay.tick()
+    assert relay.snapshot("alice").retired == ()
+
+    # Subsequent retirement must spawn a live background worker and drain the queue.
+    open_window(relay, second)
+    relay.create("alice")
+    assert _wait_until(lambda: relay.snapshot("alice").retired == ())
+    with relay._retire_cond:
+        assert len(relay._retire_queue) == 0
+
+
+def test_reserve_does_not_leak_reservation_on_retirement_thread_start_failure(monkeypatch):
+    """If retirement thread startup fails inside reserve(), the caller still gets the reservation and no quota leaks."""
+    relay, _, clock = make_relay(link_ttl=60, max_links=2, links_per_hour=1)
+    other = relay.create("other")
+    open_window(relay, other)
+    clock.now += 61.0
+
+    def fail_start(self_thread: threading.Thread) -> None:
+        raise RuntimeError("simulated thread start failure")
+
+    monkeypatch.setattr(threading.Thread, "start", fail_start)
+
+    with relay.reserve("alice") as res:
+        assert res.active
+    assert not res.active
+    assert relay._reserved_slots == 0
+    assert relay._reserved_quota == {}
+
+    relay.tick()
+    assert relay.snapshot("other").retired == ()
+    # Capacity and hourly quota for alice are completely intact.
+    link = relay.create("alice")
+    assert link.key == "alice"
+
+
+def test_replace_runs_on_commit_and_cleans_up_on_retirement_thread_start_failure(monkeypatch):
+    """Thread.start() failure during replace() must not skip on_commit or leave dangling reservations/fences."""
+    relay, _, _ = make_relay(max_links=1, links_per_hour=2)
+    other = relay.create("other")
+    open_window(relay, other)
+
+    def fail_start(self_thread: threading.Thread) -> None:
+        raise RuntimeError("simulated thread start failure")
+
+    monkeypatch.setattr(threading.Thread, "start", fail_start)
+
+    committed: list[str] = []
+    result = relay.replace("alice", LinkSpec(label="Alice"), on_commit=lambda lnk: committed.append(lnk.id))
+    assert result.created and result.link is not None
+    assert committed == [result.link.id]
+    assert not relay.is_draining("alice")
+    assert relay._reserved_slots == 0
+    assert relay._reserved_quota == {}
+
+    relay.tick()
+    assert relay.snapshot("other").retired == ()
+    assert relay.links("alice") == [result.link]

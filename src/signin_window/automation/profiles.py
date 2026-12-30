@@ -176,7 +176,17 @@ class OwnedBrowserProcess:
             if fields is None or instance.exited():
                 instance.close()
                 return None
-            args = Path(f"/proc/{pid}/cmdline").read_bytes().split(b"\0")
+            try:
+                raw = Path(f"/proc/{pid}/cmdline").read_bytes()
+            except (FileNotFoundError, ProcessLookupError):
+                instance.close()
+                return None
+            except OSError as error:
+                raise ProfileError(ProfileFailure.PROFILE_OWNER_UNVERIFIED) from error
+            if raw == b"" and instance.exited():
+                instance.close()
+                return None
+            args = raw.split(b"\0")
             expected = os.fsencode(f"--user-data-dir={profile}")
             # Chromium may rewrite argv into one space-joined process title.
             # Match the whole profile argument with boundaries in that form;

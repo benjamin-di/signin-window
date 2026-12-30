@@ -152,6 +152,8 @@ class Link:
     reopened: bool = False
     #: The host stopped following it: whatever closes it from now on leaves a window that signed in to its runner.
     _left: bool = field(default=False, repr=False)
+    #: Active start/advance/retire operations currently running for this link (protected by Relay._lock).
+    _in_flight: int = field(default=0, repr=False)
 
     def show(self, **fields: object) -> None:
         """Public fields of the link's state, for its page (never a secret: the page is the id's holder's)."""
@@ -342,6 +344,14 @@ class Relay:
         self._stops = 0  # how often the last one ended: what was under way then must open or cancel nothing after
         self._warned = False
         self._hooks = threading.Lock()  # one hook at a time: a check and the write that follows go together
+        self._retire_lock = threading.Lock()
+        self._retire_cond = threading.Condition(self._retire_lock)
+        self._retire_queue: dict[str, Link] = {}
+        self._retire_workers = 0
+        self._retire_busy = 0
+        self._retire_max_workers = 4
+        self._retire_max_queue = max(max_links * 2, self._retire_max_workers * 4)
+        self._retire_idle_seconds = 1.0
 
     # -- links ----------------------------------------------------------------------------------------------------
 
@@ -411,9 +421,10 @@ class Relay:
     def tick(self) -> None:
         now, stops = self._clock(), self._stops
         with self._lock:
-            self._expire(now)
+            to_retire = self._expire(now)
             links = list(self._links.values())
             retired = list(self._retired.values())
+        self._schedule_retire(to_retire)
         for link in links:
             if stops != self._stops:
                 return
@@ -424,7 +435,8 @@ class Relay:
                 return
             if link._purged:
                 with self._lock:
-                    self._retired.pop(link.id, None)
+                    if link._in_flight == 0:
+                        self._drop_retired_locked(link.id)
                 continue
             if link.next_poll <= now:
                 if link.closing:
@@ -433,11 +445,106 @@ class Relay:
                     self.advance(link)
             if link.lock.acquire(blocking=False):
                 try:
-                    if link._purged or (not link.closing and (link.state not in ACTIVE or link.window_id is None)):
-                        with self._lock:
-                            self._retired.pop(link.id, None)
+                    with self._lock:
+                        if link._in_flight == 0 and (
+                            link._purged or (not link.closing and (link.state not in ACTIVE or link.window_id is None))
+                        ):
+                            self._drop_retired_locked(link.id)
                 finally:
                     link.lock.release()
+
+    def _drop_retired_locked(self, link_id: str) -> None:
+        """Remove a settled/purged link from both ``_retired`` and ``_retire_queue`` (hold ``self._lock``)."""
+        self._retired.pop(link_id, None)
+        with self._retire_cond:
+            self._retire_queue.pop(link_id, None)
+
+    def _schedule_retire(self, links: Iterable[Link]) -> None:
+        """Enqueue retired links for bounded, deduplicated background retirement (never hold ``self._lock``)."""
+        batch = tuple(links)
+        if not batch:
+            return
+        to_spawn = 0
+        with self._lock:
+            with self._retire_cond:
+                added = 0
+                for link in batch:
+                    if link.id not in self._retired or link._purged:
+                        continue
+                    if link.id in self._retire_queue:
+                        continue
+                    if len(self._retire_queue) >= self._retire_max_queue:
+                        break
+                    self._retire_queue[link.id] = link
+                    added += 1
+                if not added:
+                    return
+                idle = self._retire_workers - self._retire_busy
+                pending = len(self._retire_queue)
+                if pending > idle and self._retire_workers < self._retire_max_workers:
+                    to_spawn = min(pending - idle, self._retire_max_workers - self._retire_workers)
+                    self._retire_workers += to_spawn
+                self._retire_cond.notify(min(pending, self._retire_max_workers))
+        started = 0
+        try:
+            for _ in range(to_spawn):
+                threading.Thread(target=self._retire_worker, daemon=True).start()
+                started += 1
+        except Exception:
+            log.warning(
+                "could not start retirement worker; leaving retired links for foreground reconciliation",
+                exc_info=True,
+            )
+        finally:
+            unstarted = to_spawn - started
+            if unstarted > 0:
+                with self._retire_cond:
+                    self._retire_workers = max(0, self._retire_workers - unstarted)
+
+    def _retire_worker(self) -> None:
+        try:
+            while True:
+                with self._retire_cond:
+                    if not self._retire_queue:
+                        self._retire_cond.wait(timeout=self._retire_idle_seconds)
+                    if not self._retire_queue:
+                        self._retire_workers -= 1
+                        return
+                    link_id = next(iter(self._retire_queue))
+                    link = self._retire_queue.pop(link_id)
+                    self._retire_busy += 1
+                try:
+                    self._retire(link)
+                except Exception:
+                    log.warning("retirement worker failed for %s", link.key, exc_info=True)
+                finally:
+                    with self._retire_cond:
+                        self._retire_busy -= 1
+        except BaseException:
+            with self._retire_cond:
+                self._retire_workers = max(0, self._retire_workers - 1)
+            raise
+
+    def _retire_link_locked(self, link: Link, to_retire: list[Link]) -> None:
+        """Mark a popped link closed and track/queue it for retirement if it has active or in-flight work."""
+        link.closed = True
+        link.view_token = None
+        needs_tracking = link.window_id is not None or link.closing or link._in_flight > 0
+        if needs_tracking:
+            self._track_retired_locked(link)
+            if link.state != "saving":
+                to_retire.append(link)
+
+    def _leave_in_flight(self, link: Link) -> None:
+        """Decrement ``link._in_flight`` and immediately drop settled retired links (hold ``link.lock``)."""
+        with self._lock:
+            link._in_flight = max(0, link._in_flight - 1)
+            if (
+                link._in_flight == 0
+                and link.id in self._retired
+                and (link._purged or (not link.closing and (link.state not in ACTIVE or link.window_id is None)))
+            ):
+                self._drop_retired_locked(link.id)
 
     def _track_retired_locked(self, link: Link, *, reset_poll: bool = True) -> list[Link]:
         if link._purged:
@@ -499,36 +606,28 @@ class Relay:
         label: str | None = None,
         context: AttemptContext | None = None,
         reservation: SlotReservation | None = None,
+        to_retire: list[Link] | None = None,
     ) -> tuple[Link, list[Link]]:
+        retire_list = to_retire if to_retire is not None else []
         made = self._prune_made_locked(key, now)
         if reservation is not None:
             self._consume_reservation_locked(key, reservation)
-            self._expire(now)
+            retire_list.extend(self._expire(now))
         else:
             if len(made) + self._reserved_quota.get(key, 0) >= self.links_per_hour:
                 raise LinkLimited(key)
-            self._expire(now)
+            retire_list.extend(self._expire(now))
             if len(self._retired) + self._reserved_slots >= self.max_links:
                 raise LinkLimited(key)
+        made = self._prune_made_locked(key, now)
         made.append(now)
-        to_retire: list[Link] = []
         replaced = [link for link in self._links.values() if link.key == key]
         for link in replaced:
             self._links.pop(link.id, None)
-            link.closed = True
-            link.view_token = None
-            if link.window_id is not None:
-                self._track_retired_locked(link)
-                if link.state != "saving":
-                    to_retire.append(link)
+            self._retire_link_locked(link, retire_list)
         while len(self._links) >= self.max_links:
             oldest = self._links.pop(min(self._links.values(), key=lambda link: link.created).id)
-            oldest.closed = True
-            oldest.view_token = None
-            if oldest.window_id is not None:
-                self._track_retired_locked(oldest)
-                if oldest.state != "saving":
-                    to_retire.append(oldest)
+            self._retire_link_locked(oldest, retire_list)
         link_id = secrets.token_urlsafe(24)
         link = Link(
             link_id,
@@ -541,7 +640,7 @@ class Relay:
         )
         link.context = context
         self._links[link.id] = link
-        return link, to_retire
+        return link, retire_list
 
     def _rollback_link(self, link: Link) -> None:
         with self._lock:
@@ -550,7 +649,7 @@ class Relay:
             link.view_token = None
             link.reopened = False
             self._links.pop(link.id, None)
-            self._retired.pop(link.id, None)
+            self._drop_retired_locked(link.id)
             self._refund_quota_locked(link.key, link.created)
         self._retire(link)
 
@@ -588,15 +687,20 @@ class Relay:
         if count < 1:
             raise ValueError("count must be at least 1")
         now = self._clock()
-        with self._lock:
-            made = self._prune_made_locked(key, now)
-            if len(made) + self._reserved_quota.get(key, 0) + count > self.links_per_hour:
-                raise LinkLimited(key)
-            self._expire(now)
-            if len(self._retired) + self._reserved_slots + count > self.max_links:
-                raise LinkLimited(key)
-            self._reserved_slots += count
-            self._reserved_quota[key] = self._reserved_quota.get(key, 0) + count
+        to_retire: list[Link] = []
+        try:
+            with self._lock:
+                made = self._prune_made_locked(key, now)
+                if len(made) + self._reserved_quota.get(key, 0) + count > self.links_per_hour:
+                    raise LinkLimited(key)
+                to_retire = self._expire(now)
+                if len(self._retired) + self._reserved_slots + count > self.max_links:
+                    raise LinkLimited(key)
+                self._reserved_slots += count
+                self._reserved_quota[key] = self._reserved_quota.get(key, 0) + count
+        finally:
+            if to_retire:
+                self._schedule_retire(to_retire)
         return SlotReservation(key=key, count=count, _relay=self)
 
     def is_draining(self, key: str) -> bool:
@@ -612,10 +716,11 @@ class Relay:
         """
         now = self._clock()
         with self._lock:
-            self._expire(now)
+            to_retire = self._expire(now)
             active = tuple(link for link in self._links.values() if link.key == key)
             retired = tuple(link for link in self._retired.values() if link.key == key)
             draining = self._draining.get(key, 0) > 0
+        self._schedule_retire(to_retire)
         return KeySnapshot(key=key, active=active, retired=retired, draining=draining)
 
     def create(
@@ -632,17 +737,21 @@ class Relay:
         if self._authorize is not None and (context is None or not context.owner):
             raise ValueError("authenticated links require a host-assigned owner")
         now = self._clock()
-        with self._lock:
-            link, to_retire = self._create_locked(
-                key,
-                now,
-                params=params,
-                label=label,
-                context=context,
-                reservation=reservation,
-            )
-        for old in to_retire:
-            threading.Thread(target=self._retire, args=(old,), daemon=True).start()
+        to_retire: list[Link] = []
+        try:
+            with self._lock:
+                link, _ = self._create_locked(
+                    key,
+                    now,
+                    params=params,
+                    label=label,
+                    context=context,
+                    reservation=reservation,
+                    to_retire=to_retire,
+                )
+        finally:
+            if to_retire:
+                self._schedule_retire(to_retire)
         log.info("a sign-in link for %s", key)
         return link
 
@@ -698,10 +807,11 @@ class Relay:
         previous: list[Link] = []
         fenced: list[Link] = []
         drained_links: list[Link] = []
+        pending_retire: list[Link] = []
         try:
             now = self._clock()
             with self._lock:
-                self._expire(now)
+                pending_retire.extend(self._expire(now))
                 seen: dict[str, Link] = {}
                 for item in self._links.values():
                     if item.key == key:
@@ -734,6 +844,9 @@ class Relay:
                 for old in previous:
                     old._drain_fences += 1
                     fenced.append(old)
+            if pending_retire:
+                self._schedule_retire(pending_retire)
+                pending_retire.clear()
 
             idle_completed: set[str] = set()
             for old in previous:
@@ -791,7 +904,7 @@ class Relay:
 
             now = self._clock()
             with self._lock:
-                self._expire(now)
+                pending_retire.extend(self._expire(now))
                 if replace_id is not None:
                     newer = next(
                         (
@@ -823,17 +936,19 @@ class Relay:
                             preserved=item,
                             drained=tuple(drained_links),
                         )
-                new_link, to_retire = self._create_locked(
+                new_link, _ = self._create_locked(
                     key,
                     now,
                     params=link_spec.params,
                     label=link_spec.label,
                     context=link_spec.context,
                     reservation=active_res,
+                    to_retire=pending_retire,
                 )
 
-            for old in to_retire:
-                threading.Thread(target=self._retire, args=(old,), daemon=True).start()
+            if pending_retire:
+                self._schedule_retire(pending_retire)
+                pending_retire.clear()
             if on_commit is not None:
                 try:
                     on_commit(new_link)
@@ -851,6 +966,8 @@ class Relay:
                 self._exit_draining(key)
             if own_reservation is not None:
                 own_reservation.release()
+            if pending_retire:
+                self._schedule_retire(pending_retire)
 
     def drain_and_purge(
         self,
@@ -884,7 +1001,7 @@ class Relay:
         try:
             now = self._clock()
             with self._lock:
-                self._expire(now)
+                to_retire = self._expire(now)
                 seen: dict[str, Link] = {}
                 for item in self._links.values():
                     if item.key == key:
@@ -896,6 +1013,7 @@ class Relay:
                     if item.key == key:
                         seen[item.id] = item
                 candidates = list(seen.values())
+            self._schedule_retire(to_retire)
 
             targets = [link for link in candidates if predicate is None or predicate(link)]
             with self._lock:
@@ -943,7 +1061,7 @@ class Relay:
                     link.reopened = False
                     link.viewer_revoked = True
                     self._links.pop(link.id, None)
-                    self._retired.pop(link.id, None)
+                    self._drop_retired_locked(link.id)
                     purged.append(link)
             return DrainResult(
                 purged=tuple(purged),
@@ -960,45 +1078,59 @@ class Relay:
     def links(self, key: str) -> list[Link]:
         """The open links of ``key``."""
         with self._lock:
-            self._expire(self._clock())
-            return [link for link in self._links.values() if link.key == key]
+            to_retire = self._expire(self._clock())
+            result = [link for link in self._links.values() if link.key == key]
+        self._schedule_retire(to_retire)
+        return result
 
-    def _expire(self, now: float) -> None:
+    def _expire(self, now: float) -> list[Link]:
         for link in [*self._links.values(), *self._retired.values()]:
             if link._taking is not None and now > link._taking and link.lock.acquire(blocking=False):
                 try:  # nobody asked again in time (no lifespan and no page): the session is gone
                     if link._taking is not None and now > link._taking:  # not settled while this waited its turn
                         link.window_id, link._taking, link.layout, link.state = None, None, "", "failed"
-                        self._retired.pop(link.id, None)
+                        if link._in_flight == 0:
+                            self._drop_retired_locked(link.id)
                 finally:
                     link.lock.release()
+        to_retire: list[Link] = []
         for link in [x for x in self._links.values() if now > x.expires]:
             self._links.pop(link.id, None)
-            link.closed = True
-            link.view_token = None
-            if link.state == "saving" and link.window_id is not None:
-                self._track_retired_locked(link)
-            else:
-                threading.Thread(target=self._retire, args=(link,), daemon=True).start()
+            self._retire_link_locked(link, to_retire)
+        for made_key in list(self._made):
+            made = self._made[made_key]
+            while made and now - made[0] > 3600:
+                made.popleft()
+            if not made and made_key not in self._reserved_quota:
+                del self._made[made_key]
+        return to_retire
 
     def find(self, link_id: str, address: str) -> Link | str:
         """The open link with this id, else "expired", or "limited" once this address asked for too many ids that
         do not exist. A real link always works: misses never lock anyone out of their own link."""
         now = self._clock()
         with self._lock:
-            self._expire(now)
+            to_retire = self._expire(now)
             link = self._links.get(link_id) if LINK_ID.match(link_id or "") else None
             if link is not None:
-                return link
-            if not self._misses.allowed(address, now):
-                return "limited"
-            self._misses.record(address, now)
-            return "expired"
+                result: Link | str = link
+            elif not self._misses.allowed(address, now):
+                result = "limited"
+            else:
+                self._misses.record(address, now)
+                result = "expired"
+        self._schedule_retire(to_retire)
+        return result
 
     def _retire(self, link: Link, *, force: bool = False) -> None:
         """Close a replaced or expired link's window, once any start or poll on it has finished."""
         with link.lock:
-            self._close(link, force=force)
+            with self._lock:
+                link._in_flight += 1
+            try:
+                self._close(link, force=force)
+            finally:
+                self._leave_in_flight(link)
 
     def _backend_close(self, window_id: str, *, cancel_only: bool, keep_reopened: bool = False) -> bool:
         """Return True if a cancel/close was issued, False if the backend lacks atomic cancel_only."""
@@ -1079,7 +1211,7 @@ class Relay:
         if link.state in CANCELLABLE or (force and link.state in ACTIVE):
             link.state = "cancelled"
         with self._lock:
-            self._retired.pop(link.id, None)
+            self._drop_retired_locked(link.id)
 
     # -- the sign-in ----------------------------------------------------------------------------------------------
 
@@ -1089,60 +1221,73 @@ class Relay:
     def start(self, link: Link, layout: str) -> None:
         stops = self._stops  # before waiting for the link: another start may hold it until after a shutdown
         with link.lock:
-            if (
-                stops != self._stops
-                or self._is_fenced(link)
-                or link.state in ACTIVE
-                or link.state in FINAL
-                or link.starts >= self.max_starts
-            ):
-                return
-            if self._before_start is not None:
-                with self._hooks:
-                    try:
-                        refused = self._before_start(link)
-                    except Exception as exc:
-                        log.warning("%s: the start hook failed: %s", link.key, type(exc).__name__)
-                        refused = "failed"
-                if refused is not None:
-                    link.state = refused if refused in self.text.outcomes else "failed"
+            with self._lock:
+                if (
+                    stops != self._stops
+                    or self._is_fenced(link, locked=True)
+                    or link.state in ACTIVE
+                    or link.state in FINAL
+                    or link.starts >= self.max_starts
+                ):
                     return
-            if stops != self._stops:
-                return  # the host shut down meanwhile
-            link.starts += 1
-            link.state = "starting"  # the service may take a while to answer; the page says so meanwhile
-            chosen = layout if layout in ("phone", "desktop") else "desktop"
+                link._in_flight += 1
             try:
-                window = self.backend.start(chosen, **link.params)
-                window_id, returned_layout, view_token = window["id"], window.get("layout"), window.get("view_token")
-            except LoginBusy:
-                link.starts -= 1  # no window opened: the person may try until a slot is free
-                link.state = "busy"
-                return
-            except LoginUnavailable:
-                link.state = "failed"
-                return
-            except BaseException:
-                link.state = "failed"  # not "starting" for ever: the person can try again
-                raise
-            link.reopened, link._taking, link._left = False, None, False
-            link.window_id, link.host = window_id, ""
-            link.layout = str(returned_layout) if returned_layout in ("phone", "desktop") else chosen
-            link.viewer_revoked = False
-            link.view_token = str(view_token) if view_token else None  # or in a later state
-            if self._is_fenced(link) or stops != self._stops:
-                link._left = stops != self._stops
-                self._close(link)
-                return
-            log.info("%s opened a sign-in window", link.key)
+                if self._before_start is not None:
+                    with self._hooks:
+                        try:
+                            refused = self._before_start(link)
+                        except Exception as exc:
+                            log.warning("%s: the start hook failed: %s", link.key, type(exc).__name__)
+                            refused = "failed"
+                    if refused is not None:
+                        link.state = refused if refused in self.text.outcomes else "failed"
+                        return
+                if stops != self._stops:
+                    return  # the host shut down meanwhile
+                link.starts += 1
+                link.state = "starting"  # the service may take a while to answer; the page says so meanwhile
+                chosen = layout if layout in ("phone", "desktop") else "desktop"
+                try:
+                    window = self.backend.start(chosen, **link.params)
+                    window_id, returned_layout, view_token = (
+                        window["id"],
+                        window.get("layout"),
+                        window.get("view_token"),
+                    )
+                except LoginBusy:
+                    link.starts -= 1  # no window opened: the person may try until a slot is free
+                    link.state = "busy"
+                    return
+                except LoginUnavailable:
+                    link.state = "failed"
+                    return
+                except BaseException:
+                    link.state = "failed"  # not "starting" for ever: the person can try again
+                    raise
+                link.reopened, link._taking, link._left = False, None, False
+                link.window_id, link.host = window_id, ""
+                link.layout = str(returned_layout) if returned_layout in ("phone", "desktop") else chosen
+                link.viewer_revoked = False
+                link.view_token = str(view_token) if view_token else None  # or in a later state
+                if self._is_fenced(link) or stops != self._stops:
+                    link._left = stops != self._stops
+                    self._close(link)
+                    return
+                log.info("%s opened a sign-in window", link.key)
+            finally:
+                self._leave_in_flight(link)
 
     def advance(self, link: Link) -> None:
         """Follow the window; once it ends, run the hook that says how it went."""
         if not link.lock.acquire(blocking=False):
             return  # another poll is already on it
+        entered = False
         try:
             if link._purged or link.closing or link.state not in ACTIVE or link.window_id is None:
                 return
+            with self._lock:
+                link._in_flight += 1
+                entered = True
             now, stops = self._clock(), self._stops
             try:
                 # Once the session was asked for, the window reads "closed" even if the reply was lost: ask again.
@@ -1205,6 +1350,8 @@ class Relay:
             link.state = outcome
             log.info("%s: sign-in %s", link.key, outcome)
         finally:
+            if entered:
+                self._leave_in_flight(link)
             link.lock.release()
 
     def _kept(self, link: Link, window: dict[str, Any]) -> str:

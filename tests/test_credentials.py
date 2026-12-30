@@ -6,7 +6,8 @@ from types import ModuleType
 import pytest
 
 from signin_window.automation.auth import SecretDeliveryError
-from signin_window.automation.secret_filler import CredentialFiller, configured_credential_filler
+from signin_window.automation.browser import _browser_origin
+from signin_window.automation.secret_filler import CredentialFiller, _origin, configured_credential_filler
 from signin_window.automation.secrets import load_credential_reader
 
 
@@ -97,3 +98,36 @@ def test_backend_error_is_redacted_and_never_falls_back(monkeypatch):
             allowed_origins=frozenset({"https://example.com"}),
         )
     assert "SYNTHETIC_SECRET_LEAK" not in str(result.value)
+
+
+@pytest.mark.parametrize(
+    ("url", "expected"),
+    [
+        ("https://[::1]:8443/login", "https://[::1]:8443"),
+        ("https://[::1]:443/login", "https://[::1]"),
+        ("http://[::1]:80/login", "http://[::1]"),
+        ("https://127.0.0.1:8443/login", "https://127.0.0.1:8443"),
+        ("https://EXAMPLE.COM:443/login", "https://example.com"),
+        ("https://example.com:99999/login", ""),
+        ("https://example.com:bad/login", ""),
+        ("https://example.com\t/login", ""),
+    ],
+)
+def test_browser_and_secret_filler_origins_agree_including_ipv6(url: str, expected: str):
+    assert _browser_origin(url) == expected
+    assert _origin(url) == expected
+
+
+def test_secret_filler_allows_ipv6_origin():
+    reader = Reader()
+    filler = CredentialFiller(reader=reader)
+    browser = Browser()
+    browser.current_url = "https://[::1]:8443/login"
+    filler.fill(
+        browser,
+        secret_ref="example:account",
+        field="password",
+        selectors=("input",),
+        allowed_origins=frozenset({"https://[::1]:8443"}),
+    )
+    assert browser.fills == (("input",), "SYNTHETIC_VALUE")

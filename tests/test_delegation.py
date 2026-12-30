@@ -705,10 +705,10 @@ def test_management_failure_before_grant_commit_preserves_previous_grant(manager
     cookie, parameters, _ = begin(manager, provider, "user-a")
     original = manager._write_cap
 
-    def fail_browser_write(kind, *args):
+    def fail_browser_write(kind, *args, **kwargs):
         if kind == "browser":
             raise OSError("private database diagnostics")
-        return original(kind, *args)
+        return original(kind, *args, **kwargs)
 
     monkeypatch.setattr(manager, "_write_cap", fail_browser_write)
     with pytest.raises(OAuthError):
@@ -1424,3 +1424,224 @@ def test_connect_error_during_post_refresh_validation_fails_closed(manager, prov
     assert manager.connected("user-a") is False
     assert manager.revision("user-a") == "2"
     assert provider.refreshes.value == 1
+
+
+def test_account_busy_lock_raises_oauth_busy_while_corruption_raises_reconnect_required(manager, provider):
+    import sqlite3
+
+    connected(manager, provider, "user-a")
+    locker = sqlite3.connect(manager.path, isolation_level=None)
+    try:
+        locker.execute("BEGIN EXCLUSIVE")
+        with pytest.raises(OAuthError, match=r"^oauth_busy$"):
+            manager._account("user-a")
+        with pytest.raises(OAuthError, match=r"^oauth_busy$"):
+            manager.connected("user-a")
+    finally:
+        locker.execute("ROLLBACK")
+        locker.close()
+
+    assert manager.connected("user-a") is True
+
+    with manager._db() as db:
+        db.execute("UPDATE accounts SET encrypted=? WHERE owner='user-a'", (b"\x00" * 32,))
+    with pytest.raises(OAuthError, match=r"^oauth_reconnect_required$"):
+        manager._account("user-a")
+    with pytest.raises(OAuthError, match=r"^oauth_reconnect_required$"):
+        manager.connected("user-a")
+
+
+def test_sqlite_write_contention_translates_to_oauth_busy_at_transaction_boundary(manager, provider, monkeypatch):
+    import sqlite3
+
+    connected(manager, provider, "user-a")
+    ticket = manager.connection_url("user-a").rsplit("/", 1)[-1]
+    cookie, csrf, _ = manager.open_browser(ticket)
+
+    real_connect = sqlite3.connect
+
+    def short_timeout_connect(*args, **kwargs):
+        kwargs["timeout"] = 0.05
+        return real_connect(*args, **kwargs)
+
+    monkeypatch.setattr(oauth.sqlite3, "connect", short_timeout_connect)
+
+    locker = real_connect(manager.path, isolation_level=None)
+    try:
+        locker.execute("BEGIN IMMEDIATE")
+        with pytest.raises(OAuthError, match=r"^oauth_busy$"):
+            manager.browser_action(cookie, csrf, "disconnect")
+    finally:
+        locker.execute("ROLLBACK")
+        locker.close()
+
+    assert manager.connected("user-a") is True
+
+
+def test_sqlite_errorcode_is_authoritative_and_missing_account_columns_fail_closed(manager, provider):
+    import sqlite3
+
+    connected(manager, provider, "user-a")
+
+    # An incompatible accounts view referencing a missing table named "busy_archive" raises SQLITE_ERROR,
+    # NOT SQLITE_BUSY: it must map to oauth_reconnect_required rather than oauth_busy.
+    conn = sqlite3.connect(manager.path, isolation_level=None)
+    try:
+        conn.execute("DROP TABLE accounts")
+        conn.execute("CREATE VIEW accounts AS SELECT * FROM busy_archive")
+    finally:
+        conn.close()
+    with pytest.raises(OAuthError, match=r"^oauth_reconnect_required$"):
+        manager._account("user-a")
+    with pytest.raises(OAuthError, match=r"^oauth_reconnect_required$"):
+        manager.connected("user-a")
+
+    # An accounts schema missing required columns must raise oauth_reconnect_required, never KeyError.
+    conn = sqlite3.connect(manager.path, isolation_level=None)
+    try:
+        conn.execute("DROP VIEW accounts")
+        conn.execute("CREATE TABLE accounts (owner TEXT PRIMARY KEY)")
+        conn.execute("INSERT INTO accounts VALUES ('user-a')")
+    finally:
+        conn.close()
+    with pytest.raises(OAuthError, match=r"^oauth_reconnect_required$"):
+        manager._account("user-a")
+    with pytest.raises(OAuthError, match=r"^oauth_reconnect_required$"):
+        manager.connected("user-a")
+
+
+def test_finish_callback_revokes_token_outside_lock_on_failure_and_commits_atomically(manager, provider, monkeypatch):
+    import fcntl
+    import os
+
+    lock_path = manager.directory / (oauth._hash("user-a") + ".lock")
+    lock_free_during_revoke = []
+    real_revoke = manager._revoke
+
+    def check_lock_and_revoke(token):
+        fd = os.open(lock_path, os.O_RDWR)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            lock_free_during_revoke.append(True)
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except BlockingIOError:
+            lock_free_during_revoke.append(False)
+        finally:
+            os.close(fd)
+        return real_revoke(token)
+
+    monkeypatch.setattr(manager, "_revoke", check_lock_and_revoke)
+
+    # 1. Subject mismatch on reconnect revokes newly fetched token outside owner lock.
+    connected(manager, provider, "user-a")
+    cookie, params, _ = begin(manager, provider, "user-a")
+    provider.codes[params["code"]]["subject"] = "subject-other"
+    with pytest.raises(OAuthError, match=r"^oauth_reconnect_required$"):
+        manager.finish_callback(cookie, params)
+    assert provider.revoked[-1] == "synthetic-refresh-subject-other"
+    assert lock_free_during_revoke == [True]
+
+    # 2. _prove_owner failure revokes newly fetched token outside owner lock.
+    cookie, params, _ = begin(manager, provider, "user-a")
+    provider.proof_owner = "wrong-owner"
+    try:
+        with pytest.raises(OAuthError, match=r"^oauth_reconnect_required$"):
+            manager.finish_callback(cookie, params)
+    finally:
+        provider.proof_owner = None
+    assert provider.revoked[-1] == "synthetic-refresh-subject-user-a"
+    assert lock_free_during_revoke == [True, True]
+
+    # 3. DB failure during _save rolls back browser cap update too and revokes outside lock.
+    cookie, params, _ = begin(manager, provider, "user-a")
+    _, before_session = manager._cap("browser", cookie)
+    real_save = manager._save
+
+    def fail_save(*args, **kwargs):
+        raise RuntimeError("simulated db commit failure")
+
+    monkeypatch.setattr(manager, "_save", fail_save)
+    try:
+        with pytest.raises(OAuthError, match=r"^oauth_reconnect_required$"):
+            manager.finish_callback(cookie, params)
+    finally:
+        monkeypatch.setattr(manager, "_save", real_save)
+    assert manager._cap("browser", cookie)[1] == before_session
+    assert manager.revision("user-a") == "1"
+    assert provider.revoked[-1] == "synthetic-refresh-subject-user-a"
+    assert lock_free_during_revoke == [True, True, True]
+
+
+def test_browser_action_disconnect_commits_clear_and_browser_cap_atomically(manager, provider, monkeypatch):
+    connected(manager, provider, "user-a")
+    ticket = manager.connection_url("user-a").rsplit("/", 1)[-1]
+    cookie, csrf, is_connected = manager.open_browser(ticket)
+    assert is_connected is True
+    _, before_ticket = manager._cap("ticket", ticket)
+    _, before_browser = manager._cap("browser", cookie)
+    assert before_browser["ticket"] == ticket
+    revoked_before = list(provider.revoked)
+
+    real_write_cap = manager._write_cap
+
+    def fail_browser_write(kind, *args, **kwargs):
+        if kind == "browser":
+            raise RuntimeError("simulated browser cap failure")
+        return real_write_cap(kind, *args, **kwargs)
+
+    monkeypatch.setattr(manager, "_write_cap", fail_browser_write)
+    with pytest.raises(RuntimeError, match="simulated browser cap failure"):
+        manager.browser_action(cookie, csrf, "disconnect")
+    # Every disconnect mutation (ticket consumption, account clear, browser cap update) must have rolled back.
+    assert manager.connected("user-a") is True
+    assert manager.revision("user-a") == "1"
+    assert manager._cap("ticket", ticket) == ("user-a", before_ticket)
+    assert manager._cap("browser", cookie) == ("user-a", before_browser)
+    assert provider.revoked == revoked_before
+
+
+def test_access_token_records_uncertainty_and_reraises_keyboard_interrupt(manager, provider, monkeypatch):
+    provider.expires = 60
+    connected(manager, provider, "user-a")
+    provider.expires = 900
+
+    def interrupt_validate(*args, **kwargs):
+        raise KeyboardInterrupt("simulated interrupt")
+
+    monkeypatch.setattr(manager, "_validate", interrupt_validate)
+    with pytest.raises(KeyboardInterrupt, match="simulated interrupt"):
+        manager.access_token("user-a", 400)
+    assert manager.connected("user-a") is False
+    assert manager.revision("user-a") == "2"
+
+
+def test_access_token_propagates_keyboard_interrupt_even_when_uncertainty_write_is_busy(manager, provider, monkeypatch):
+    import sqlite3
+
+    provider.expires = 60
+    connected(manager, provider, "user-a")
+    provider.expires = 900
+
+    real_connect = sqlite3.connect
+    locker = None
+
+    def interrupt_under_lock(*args, **kwargs):
+        nonlocal locker
+        locker = real_connect(manager.path, isolation_level=None)
+        locker.execute("BEGIN IMMEDIATE")
+        raise KeyboardInterrupt("simulated interrupt under contention")
+
+    def short_timeout_connect(*args, **kwargs):
+        kwargs["timeout"] = 0.05
+        return real_connect(*args, **kwargs)
+
+    monkeypatch.setattr(manager, "_validate", interrupt_under_lock)
+    monkeypatch.setattr(oauth.sqlite3, "connect", short_timeout_connect)
+    try:
+        with pytest.raises(KeyboardInterrupt, match="simulated interrupt under contention"):
+            manager.access_token("user-a", 400)
+    finally:
+        if locker is not None:
+            locker.execute("ROLLBACK")
+            locker.close()
+    assert manager.connected("user-a") is False

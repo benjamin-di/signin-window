@@ -263,3 +263,75 @@ def test_download_fetches_binary_with_bearer_size_cap_and_no_redirects(tmp_path)
     finally:
         server.should_exit = True
         thread.join(5)
+
+
+@pytest.mark.parametrize("env_keys", [("HTTP_PROXY", "HTTPS_PROXY"), ("http_proxy", "https_proxy")])
+def test_login_client_ignores_ambient_proxies_by_default_and_honors_trust_env(service, monkeypatch, env_keys):
+    url, _ = service
+    for key in (
+        "HTTP_PROXY",
+        "http_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+        "NO_PROXY",
+        "no_proxy",
+        "REQUEST_METHOD",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    for key in env_keys:
+        monkeypatch.setenv(key, "http://127.0.0.1:1")
+
+    assert LoginClient(url, TOKEN).state("x" * 20) == {"state": "unknown"}
+    with pytest.raises(LoginUnavailable):
+        LoginClient(url, TOKEN, trust_env=True).state("x" * 20)
+
+
+def test_bridge_proxy_handling_across_websockets_signatures(monkeypatch):
+    from contextlib import asynccontextmanager
+
+    import websockets.asyncio.client as ws_client
+
+    seen_modern: list[dict] = []
+
+    @asynccontextmanager
+    async def modern_connect(
+        _url,
+        *,
+        additional_headers=None,
+        subprotocols=None,
+        max_size=None,
+        compression=None,
+        proxy=True,
+    ):
+        seen_modern.append({"proxy": proxy, "compression": compression})
+        raise OSError("stop")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(ws_client, "connect", modern_connect)
+    asyncio.run(LoginClient("http://127.0.0.1:8080", TOKEN).bridge("a" * 24, "b" * 32, object()))
+    asyncio.run(LoginClient("http://127.0.0.1:8080", TOKEN, trust_env=True).bridge("a" * 24, "b" * 32, object()))
+    assert seen_modern == [
+        {"proxy": None, "compression": None},
+        {"proxy": True, "compression": None},
+    ]
+
+    seen_legacy: list[dict] = []
+
+    @asynccontextmanager
+    async def legacy_connect(
+        _url,
+        *,
+        additional_headers=None,
+        subprotocols=None,
+        max_size=None,
+        compression=None,
+    ):
+        seen_legacy.append({"compression": compression})
+        raise OSError("stop")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(ws_client, "connect", legacy_connect)
+    asyncio.run(LoginClient("http://127.0.0.1:8080", TOKEN).bridge("a" * 24, "b" * 32, object()))
+    assert seen_legacy == [{"compression": None}]

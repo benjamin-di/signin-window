@@ -22,7 +22,7 @@ import sqlite3
 import stat
 import threading
 import time
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import parse_qs, quote, urlsplit
@@ -78,6 +78,21 @@ class OAuthError(Exception):
 
 class _PreDispatchConnectError(Exception):
     """Internal marker for a refresh connect failure proven pre-dispatch."""
+
+
+def _is_sqlite_busy(exc: sqlite3.Error) -> bool:
+    if not isinstance(exc, sqlite3.OperationalError):
+        return False
+    code = getattr(exc, "sqlite_errorcode", None)
+    if code is not None:
+        return (code & 0xFF) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+    msg = str(exc).lower()
+    return (
+        "database is locked" in msg
+        or "database table is locked" in msg
+        or "database schema is locked" in msg
+        or "database is busy" in msg
+    )
 
 
 def _url(value):
@@ -352,18 +367,24 @@ class OAuthManager:
 
     @contextmanager
     def _db(self):
-        db = sqlite3.connect(self.path, timeout=5, isolation_level=None)
-        db.row_factory = sqlite3.Row
+        db = None
         try:
+            db = sqlite3.connect(self.path, timeout=5, isolation_level=None)
+            db.row_factory = sqlite3.Row
             db.execute("PRAGMA secure_delete=ON")
             db.execute("BEGIN IMMEDIATE")
             yield db
             db.commit()
-        except BaseException:
-            db.rollback()
+        except BaseException as exc:
+            if db is not None:
+                with suppress(sqlite3.Error):
+                    db.rollback()
+            if isinstance(exc, sqlite3.Error) and _is_sqlite_busy(exc):
+                raise OAuthError("oauth_busy") from None
             raise
         finally:
-            db.close()
+            if db is not None:
+                db.close()
 
     @contextmanager
     def _lock(self, owner):
@@ -399,14 +420,21 @@ class OAuthManager:
         except Exception:
             raise OAuthError() from None
 
-    def _account(self, owner):
+    def _account(self, owner, *, db=None):
         # A single read-only SELECT is a committed snapshot. Status checks must
         # never wait on the owner lock held by refresh network operations.
         try:
-            with closing(sqlite3.connect(self.path.absolute().as_uri() + "?mode=ro", uri=True, timeout=0.05)) as db:
-                db.row_factory = sqlite3.Row
+            if db is not None:
                 row = db.execute("SELECT * FROM accounts WHERE owner=?", (owner,)).fetchone()
-        except sqlite3.Error:
+            else:
+                with closing(
+                    sqlite3.connect(self.path.absolute().as_uri() + "?mode=ro", uri=True, timeout=0.05)
+                ) as conn:
+                    conn.row_factory = sqlite3.Row
+                    row = conn.execute("SELECT * FROM accounts WHERE owner=?", (owner,)).fetchone()
+        except sqlite3.Error as exc:
+            if _is_sqlite_busy(exc):
+                raise OAuthError("oauth_busy") from None
             raise OAuthError() from None
         if row is None:
             return {
@@ -418,7 +446,9 @@ class OAuthManager:
             }
         account = dict(row)
         if (
-            not isinstance(account["generation"], str)
+            any(col not in account for col in ("owner", "subject", "generation", "status", "encrypted"))
+            or account["owner"] != owner
+            or not isinstance(account["generation"], str)
             or not re.fullmatch(r"[1-9][0-9]{0,18}", account["generation"])
             or account["status"] not in {"connected", "uncertain", "disconnected"}
             or not isinstance(account["subject"], str)
@@ -460,18 +490,24 @@ class OAuthManager:
         with self._db() as conn:
             conn.execute(sql, params)
 
-    def _cap(self, kind, token, *, consume=False):
+    def _cap(self, kind, token, *, consume=False, db=None):
         if not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9_-]{43}", token):
             raise OAuthError("oauth_connection_invalid")
         digest = _hash(kind + ":" + token)
-        with self._db() as db:
-            row = db.execute("SELECT * FROM capabilities WHERE digest=? AND kind=?", (digest, kind)).fetchone()
+
+        def read(conn):
+            row = conn.execute("SELECT * FROM capabilities WHERE digest=? AND kind=?", (digest, kind)).fetchone()
             if not row or row["expires"] <= time.time():
                 raise OAuthError("oauth_connection_invalid")
             payload = self._decrypt(kind, row["owner"], [digest, row["expires"]], row["encrypted"])
             if consume:
-                db.execute("DELETE FROM capabilities WHERE digest=?", (digest,))
-        return row["owner"], payload
+                conn.execute("DELETE FROM capabilities WHERE digest=?", (digest,))
+            return row["owner"], payload
+
+        if db is not None:
+            return read(db)
+        with self._db() as conn:
+            return read(conn)
 
     def _new_cap(self, kind, owner, payload, *, lifetime=None, db=None, now=None):
         token = secrets.token_urlsafe(32)
@@ -498,12 +534,12 @@ class OAuthManager:
         with self._db() as conn:
             write(conn)
 
-    def connected(self, owner):
+    def _connected(self, owner, *, db=None):
         owner = _owner(owner)
         while True:
             with self._refresh_lock:
                 seq = self._refresh_seq
-            account = self._account(owner)
+            account = self._account(owner) if db is None else self._account(owner, db=db)
             if account["status"] == "connected":
                 return True
             if account["status"] != "uncertain":
@@ -514,8 +550,15 @@ class OAuthManager:
                 if self._refresh_seq == seq:
                     return False
 
+    def connected(self, owner):
+        return self._connected(owner)
+
+    def _revision(self, owner, *, db=None):
+        owner = _owner(owner)
+        return (self._account(owner) if db is None else self._account(owner, db=db))["generation"]
+
     def revision(self, owner):
-        return self._account(_owner(owner))["generation"]
+        return self._revision(owner)
 
     def connection_url(self, owner):
         with self._lock(owner):
@@ -838,14 +881,15 @@ class OAuthManager:
             if action not in ("connect", "disconnect"):
                 raise OAuthError("oauth_connection_invalid")
             account = self._account(owner)
-            if ticket := session.get("ticket"):
-                ticket_owner, payload = self._cap("ticket", ticket)
-                if ticket_owner != owner or payload["generation"] != account["generation"]:
-                    raise OAuthError("oauth_connection_invalid")
-                self._cap("ticket", ticket, consume=True)
-                session = {k: v for k, v in session.items() if k != "ticket"}
-                self._write_cap("browser", cookie, owner, session)
             if action == "connect":
+                if ticket := session.get("ticket"):
+                    with self._db() as db:
+                        ticket_owner, payload = self._cap("ticket", ticket, db=db)
+                        if ticket_owner != owner or payload["generation"] != account["generation"]:
+                            raise OAuthError("oauth_connection_invalid")
+                        self._cap("ticket", ticket, consume=True, db=db)
+                        session = {k: v for k, v in session.items() if k != "ticket"}
+                        self._write_cap("browser", cookie, owner, session, db=db)
                 metadata = self._metadata()
                 verifier, nonce = secrets.token_urlsafe(48), secrets.token_urlsafe(32)
                 state = self._new_cap(
@@ -869,11 +913,15 @@ class OAuthManager:
                         prompt="consent",
                     )
                 return {"redirect": location}
-            if action != "disconnect":
-                raise OAuthError("oauth_connection_invalid")
-            revoke = self._clear(account)
-            session = {"csrf": secrets.token_urlsafe(32), "generation": self._account(owner)["generation"]}
-            self._write_cap("browser", cookie, owner, session)
+            with self._db() as db:
+                if ticket := session.get("ticket"):
+                    ticket_owner, payload = self._cap("ticket", ticket, db=db)
+                    if ticket_owner != owner or payload["generation"] != account["generation"]:
+                        raise OAuthError("oauth_connection_invalid")
+                    self._cap("ticket", ticket, consume=True, db=db)
+                revoke = self._clear(account, db=db)
+                session = {"csrf": secrets.token_urlsafe(32), "generation": account["generation"]}
+                self._write_cap("browser", cookie, owner, session, db=db)
         self._revoke(revoke)
         return {"csrf": session["csrf"], "connected": False}
 
@@ -884,6 +932,8 @@ class OAuthManager:
             raise OAuthError("oauth_connection_invalid")
         state = parameters.get("state", "")
         owner, _ = self._cap("state", state)
+        revoke = None
+        error: OAuthError | None = None
         with self._lock(owner):
             browser_owner, _ = self._browser(cookie)
             if browser_owner != owner:
@@ -903,6 +953,7 @@ class OAuthManager:
                 or any(c.isspace() for c in code)
             ):
                 raise OAuthError("oauth_connection_invalid")
+            token = None
             try:
                 with self._client() as client:
                     token = client.fetch_token(
@@ -922,21 +973,38 @@ class OAuthManager:
                     status="connected",
                 )
                 session = {"csrf": secrets.token_urlsafe(32), "generation": account["generation"]}
-                self._write_cap("browser", cookie, owner, session)
-                self._save(account, grant)
+                with self._db() as db:
+                    self._write_cap("browser", cookie, owner, session, db=db)
+                    self._save(account, grant, db=db)
                 return {"csrf": session["csrf"], "connected": True}
-            except Exception:
-                raise OAuthError() from None
+            except Exception as exc:
+                revoke = token
+                if isinstance(exc, OAuthError) and exc.code == "oauth_busy":
+                    error = exc
+                elif isinstance(exc, sqlite3.Error) and _is_sqlite_busy(exc):
+                    error = OAuthError("oauth_busy")
+                else:
+                    error = OAuthError()
+        if revoke is not None:
+            self._revoke(revoke)
+        raise error
 
-    def _clear(self, account):
+    def _clear(self, account, *, db=None):
         try:
             token = self._grant(account).get("token") if account["encrypted"] else None
         except OAuthError:
             token = None
         account.update(generation=str(int(account["generation"]) + 1), status="disconnected")
-        self._save(account)
-        with self._db() as db:
-            db.execute("DELETE FROM capabilities WHERE owner=? AND kind='state'", (account["owner"],))
+
+        def clear(conn):
+            self._save(account, db=conn)
+            conn.execute("DELETE FROM capabilities WHERE owner=? AND kind='state'", (account["owner"],))
+
+        if db is not None:
+            clear(db)
+            return token
+        with self._db() as conn:
+            clear(conn)
         return token
 
     def disconnect(self, owner):
@@ -1038,10 +1106,19 @@ class OAuthManager:
                     self._save(account, new)
                 except _PreDispatchConnectError:
                     raise OAuthError("oauth_provider_unreachable") from None
-                except BaseException:
+                except BaseException as exc:
                     account["status"] = "uncertain"
                     account["generation"] = str(int(account["generation"]) + 1)
-                    self._save(account, grant)
+                    try:
+                        self._save(account, grant)
+                    except Exception as save_exc:
+                        if not isinstance(exc, Exception):
+                            raise exc from None
+                        if isinstance(save_exc, OAuthError) and save_exc.code == "oauth_busy":
+                            raise
+                        raise OAuthError() from None
+                    if not isinstance(exc, Exception):
+                        raise
                     raise OAuthError() from None
             finally:
                 with self._refresh_lock:

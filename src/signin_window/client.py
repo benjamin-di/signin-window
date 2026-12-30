@@ -8,6 +8,7 @@ the default ``Backend`` of ``signin_window.relay.Relay``.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import re
 import secrets
@@ -136,14 +137,25 @@ class _NoRedirects(urllib.request.HTTPRedirectHandler):
 class LoginClient:
     """``token`` is the service's bearer; or ``token_file``, read on every call (so it can be rotated)."""
 
-    def __init__(self, base_url: str, token: str | None = None, *, token_file: str | Path | None = None) -> None:
+    def __init__(
+        self,
+        base_url: str,
+        token: str | None = None,
+        *,
+        token_file: str | Path | None = None,
+        trust_env: bool = False,
+    ) -> None:
         if (token is None) == (token_file is None):
             raise ValueError("give exactly one of token and token_file")
         if not re.match(r"https?://", base_url):
             raise ValueError("base_url must be http(s)")
         self.base = base_url.rstrip("/")
         self._token, self._token_file = token, Path(token_file) if token_file is not None else None
-        self._opener = urllib.request.build_opener(_NoRedirects())
+        self._trust_env = trust_env
+        if trust_env:
+            self._opener = urllib.request.build_opener(_NoRedirects())
+        else:
+            self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirects())
         self._handover = threading.Lock()  # one result() at a time: a receipt must outlive the call that lost its reply
         self._receipts: dict[str, str] = {}  # window id -> its receipt, after its reply was lost
 
@@ -290,11 +302,16 @@ class LoginClient:
         if not VIEW_TOKEN.match(view_token or ""):
             raise LoginUnavailable("bad token")
         url = "ws" + self.base[len("http") :] + f"/logins/{self._id(window_id)}/vnc?t={view_token}"
+        connect_kwargs: dict[str, Any] = {
+            "additional_headers": {"Authorization": self._authorization()},
+            "subprotocols": ["binary"],
+            "max_size": None,
+            "compression": None,
+        }
+        if not self._trust_env and "proxy" in inspect.signature(connect).parameters:
+            connect_kwargs["proxy"] = None
         try:
-            async with connect(
-                url, additional_headers={"Authorization": self._authorization()}, subprotocols=["binary"],
-                max_size=None, compression=None,
-            ) as upstream:  # fmt: skip
+            async with connect(url, **connect_kwargs) as upstream:
 
                 async def to_window() -> None:
                     while True:
